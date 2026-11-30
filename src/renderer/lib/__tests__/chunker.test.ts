@@ -8,8 +8,10 @@ import { describe, it, expect } from 'vitest';
 //  (2) 페이지 **내부** 분할(splitByCodepoint)에는 오버랩이 적용되지 않는다 — 답이 그 경계에
 //      걸리면 어느 청크에도 온전히 담기지 않아 RAG 가 근거를 못 찾는다("맞아 보이지만 틀린 답").
 // ─────────────────────────────────────────────────────────────────────────────
-import { chunkText, chunkChapters, chunkTextWithOverlap, chunkTextWithOverlapByPage, estimateCharsPerToken } from '../chunker';
+import { chunkText, chunkChapters, chunkTextWithOverlap, chunkTextWithOverlapByPage, estimateCharsPerToken, chunkCharLimit, fitsChunkTokenLimit } from '../chunker';
 import type { Chapter } from '../../types';
+import { estimateTokens, charTokenCostUnits } from '../../../shared/ollama-context';
+import { TOKEN_SAMPLES, makeApiDoc, makeLabeledDoc, KO_PARAGRAPH, EN_PARAGRAPH, rep } from '../../../shared/__tests__/token-samples';
 
 describe('페이지 내부 분할의 오버랩 (QA23)', () => {
   // 픽스처는 **고유 토큰**이어야 한다 — 반복 패턴이면 어떤 부분문자열도 어디에나 있어
@@ -129,6 +131,274 @@ describe('chunkText', () => {
       expect(chunks.length).toBeLessThan(60);
       expect(chunks.join('')).toContain('가');
     }
+  });
+});
+
+/**
+ * 청크의 **토큰 상한** (2026-11-30).
+ *
+ * chunkText 는 "청크 크기(토큰) × 문서의 글자/토큰 비" 로 **글자 수** 상한을 정한다. 그 비는 한글
+ * 비율만 보고 1.5~4.0 으로 잡는데, 표·JSON·날짜가 많은 문서는 실제로 1.1~1.6 이다. 그래서 기본 설정
+ * (4,000토큰)의 청크 하나가 실측 **8,000~12,500토큰**이 됐다(실문서: API 명세서 3종). 입력이 창을
+ * 다 먹어 요약이 중간에 끊겼고, 심한 청크는 입력만으로 창(12,288)을 넘겼다.
+ *
+ * 글자 수 상한은 그대로 두고 **추정 토큰이 설정의 1.5배를 넘지 못하게** 두 번째 상한을 건다. 1.5 는
+ * 기본 설정의 요청이 어떤 문서에서든 12,288 창에 들어가는 값이다. 영어 산문과 단락이 긴 한국어
+ * 산문은 그 아래라 그대로이고, PDF 꼴 한국어 산문은 걸쳐 있어 청크가 조금 는다(아래에서 수치로 지킨다).
+ */
+describe('chunkText — 토큰 밀도가 높은 문서의 청크 상한', () => {
+  const CEILING = 1.5;
+
+  /** 종전 chunkText 그대로(글자 수 상한만) — 산문 문서의 분할이 바뀌지 않았음을 대조하는 기준. */
+  function charOnlyChunks(text: string, maxChunkSize: number): string[] {
+    const maxChars = Math.max(100, Math.floor(maxChunkSize * estimateCharsPerToken(text)));
+    if (text.length <= maxChars) return [text];
+    const chunks: string[] = [];
+    let current = '';
+    for (const para of text.split(/\n\n+/)) {
+      if ((current + '\n\n' + para).length > maxChars && current.length > 0) {
+        if (current.trim()) chunks.push(current.trim());
+        current = para;
+      } else {
+        current = current ? current + '\n\n' + para : para;
+      }
+    }
+    if (current.trim()) chunks.push(current.trim());
+    return chunks.flatMap((chunk) => {
+      if (chunk.length <= maxChars) return [chunk];
+      const cps = Array.from(chunk);
+      const out: string[] = [];
+      for (let i = 0; i < cps.length; i += maxChars) out.push(cps.slice(i, i + maxChars).join(''));
+      return out;
+    });
+  }
+
+  it('API 명세서 꼴 문서: 어떤 청크도 추정 토큰이 설정의 1.5배를 넘지 않는다', () => {
+    const doc = makeApiDoc(120_000);
+    const chunks = chunkText(doc, 4000);
+    expect(chunks.length).toBeGreaterThan(1);
+    const heaviest = Math.max(...chunks.map((c) => estimateTokens(c)));
+    expect(heaviest, `가장 무거운 청크의 추정 토큰 ${heaviest}`).toBeLessThanOrEqual(4000 * CEILING);
+    // 글자 수 상한만으로는 못 막는다는 근거 — 이 대조가 없으면 위 단언이 공허할 수 있다.
+    const before = Math.max(...charOnlyChunks(doc, 4000).map((c) => estimateTokens(c)));
+    expect(before).toBeGreaterThan(4000 * CEILING);
+  });
+
+  it('상한에 걸려도 내용을 잃지 않는다 (단락 경계 분할)', () => {
+    const doc = makeApiDoc(60_000);
+    const chunks = chunkText(doc, 4000);
+    const strip = (t: string) => t.replace(/\s+/g, '');
+    expect(strip(chunks.join('\n\n'))).toBe(strip(doc));
+  });
+
+  it('빈 줄 없는 거대 단락(표·OCR 결과)도 같은 상한으로 잘린다', () => {
+    // 단락 경계가 없으면 글자 단위 강제 분할 경로로 간다 — 그 경로도 토큰을 세야 한다.
+    const text = rep(TOKEN_SAMPLES.table_cells!, 60_000).trim();
+    expect(text).not.toContain('\n\n');
+    const chunks = chunkText(text, 4000);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) expect(estimateTokens(c)).toBeLessThanOrEqual(4000 * CEILING);
+    expect(chunks.join('')).toBe(text);
+  });
+
+  it('숫자뿐인 문서도 상한 안이다 (글자 하나가 토큰 하나인 극단)', () => {
+    const text = rep(TOKEN_SAMPLES.digits_grouped!, 40_000).trim();
+    for (const c of chunkText(text, 4000)) expect(estimateTokens(c)).toBeLessThanOrEqual(4000 * CEILING);
+  });
+
+  it.each([
+    ['단락이 긴 한국어', KO_PARAGRAPH],
+    ['영어', EN_PARAGRAPH],
+  ])('%s 산문 문서의 분할은 종전과 똑같다', (_label, paragraph) => {
+    // 청크가 줄면 LLM 호출 수(시간·클라우드 비용)가 늘고 요약 구성이 달라진다. 영어 산문(설정의
+    // 1.0~1.2배)과 줄바꿈 없이 단락이 긴 한국어 산문(1.4~1.5배)은 상한 아래라 한 글자도 달라지지 않는다.
+    const doc = makeLabeledDoc(paragraph, 40);
+    const chunks = chunkText(doc, 4000);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks).toEqual(charOnlyChunks(doc, 4000));
+  });
+
+  /**
+   * **한국어 산문이 전부 종전과 같지는 않다**(재검토 2026-11-30 — 위 테스트 하나만 보고 "산문은 한
+   * 글자도 안 바뀐다" 고 적어 둔 것이 틀렸다). 한국어 청크는 종전에도 설정의 1.4~1.8배였고 상한 1.5 는
+   * 그 분포 **한가운데**다. PDF 처럼 줄마다 줄바꿈이 있거나(줄바꿈 하나가 1.1토큰) 단락이 짧거나
+   * (단락마다 라벨) 숫자가 섞이면 1.5 를 넘어, 청크가 최대 15% 작아진다.
+   *
+   * 상한을 올려 피할 수도 있었지만(1.8 이면 한국어 산문은 종전과 같다) 그러면 기본 설정의 청크가
+   * 최상위 창(16,384)으로 간다. 1.5 는 "기본 워크플로는 어떤 문서든 12,288 창 안" 을 지키는 값이다
+   * (`ollama-context-budget.test.ts`). 그 대가를 여기에 수치로 못 박는다 — 상한을 건드리면 이 값이 움직인다.
+   */
+  it('PDF 꼴 한국어 산문: 청크가 조금 늘 수 있다 — 종전의 1.25배(올림)·전체 호출 15% 안', () => {
+    const sentences = [
+      '운영체제는 하드웨어 자원을 관리하고 응용 프로그램이 실행될 환경을 제공한다.',
+      '2024년 기준 전체 이용자는 1,284만 명으로 전년 대비 12.4% 늘었다.',
+      '스케줄러는 준비 큐에서 다음에 실행할 프로세스를 고른다.',
+      '가상 메모리는 물리 메모리보다 큰 주소 공간을 제공하며 페이지 단위로 관리된다.',
+      '제3조 제2항에 따라 신청일로부터 30일 이내에 결과를 통지한다.',
+      '교착 상태는 둘 이상의 프로세스가 서로가 가진 자원을 기다리며 멈춘 상태를 말한다.',
+      '따라서 대화형 시스템에서는 시분할 방식이 널리 쓰인다.',
+    ];
+    // PDF 추출 꼴: 한 단락이 1~3문장이고, 38자마다 줄이 바뀐다. 단락마다 쪽 라벨이 붙는다.
+    const wrap = (s: string): string => (s.match(/.{1,38}/g) ?? []).map((line) => line.trim()).join('\n');
+    const makeDoc = (paragraphs: number): string => {
+      const out: string[] = [];
+      for (let i = 0; i < paragraphs; i++) {
+        const body = Array.from({ length: 1 + (i % 3) }, (_, k) => sentences[(i * 3 + k) % sentences.length]!).join(' ');
+        out.push(`[p.${Math.floor(i / 8) + 1}] ${wrap(body)}`);
+      }
+      return out.join('\n\n');
+    };
+    const calls = (chunks: number): number => (chunks <= 1 ? 1 : chunks + 1); // 청크별 요약 + 통합 1회
+
+    let changed = 0;
+    let callsBefore = 0;
+    let callsAfter = 0;
+    for (let paragraphs = 40; paragraphs <= 640; paragraphs += 12) {
+      const doc = makeDoc(paragraphs);
+      const before = charOnlyChunks(doc, 4000);
+      const after = chunkText(doc, 4000);
+      expect(after.length, `단락 ${paragraphs}개`).toBeGreaterThanOrEqual(before.length);
+      expect(after.length, `단락 ${paragraphs}개: 종전 ${before.length}청크`).toBeLessThanOrEqual(Math.ceil(before.length * 1.25));
+      for (const c of after) expect(estimateTokens(c)).toBeLessThanOrEqual(4000 * CEILING);
+      expect(after.join('\n\n')).toBe(doc);
+      if (after.length !== before.length) changed += 1;
+      callsBefore += calls(before.length);
+      callsAfter += calls(after.length);
+    }
+    expect(changed, '전제: 상한이 실제로 무는 문서가 섞여 있어야 한다').toBeGreaterThan(0);
+    expect(callsAfter / callsBefore).toBeLessThanOrEqual(1.15);
+  });
+
+  /**
+   * 단락을 쌓으며 더한 비용과, 완성된 청크를 다시 센 비용이 **부동소수에서 1e-11 쯤 어긋났다.**
+   * 묶음의 비용이 상한과 정확히 같으면 "들어간다" 고 쌓은 묶음이 재검사에서 "넘친다" 로 뒤집혀
+   * 강제 분할로 가고, 마지막 한 글자가 따로 떨어진 청크가 됐다(8,778자 · **1자** · 3,779자).
+   * 비용을 정수 단위(1/20 토큰)로 세면 더하는 순서와 무관하게 값이 같다.
+   */
+  it('묶음의 비용이 상한과 정확히 같아도 마지막 글자가 떨어져 나가지 않는다', () => {
+    let seed = 7;
+    const rand = (): number => {
+      seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const unitsOf = (ch: string) => charTokenCostUnits(ch.charCodeAt(0));
+    const alphabet = ['7', 'a', ' ', '.', '3', 'b'].map((ch) => [ch, unitsOf(ch)] as const);
+    const [uA, uSpace, uSep] = [unitsOf('a'), unitsOf(' '), 2 * unitsOf('\n')];
+    const LIMIT = 4000 * 1.5 * 20; // 기본 설정의 토큰 상한을 단위로
+    const tail = 'Next paragraph that must start a new chunk. '.repeat(40).trim();
+    let built = 0;
+    for (let iter = 0; iter < 400; iter++) {
+      const paras: string[] = [];
+      let total = 0;
+      for (;;) {
+        let p = 'x';
+        let u = uA;
+        const want = 2000 + Math.floor(rand() * 12000);
+        while (u < want) { const [ch, c] = alphabet[Math.floor(rand() * alphabet.length)]!; p += ch; u += c; }
+        p += 'y'; u += uA;
+        const sep = paras.length > 0 ? uSep : 0;
+        if (total + sep + u > LIMIT - 400) break;
+        paras.push(p); total += sep + u;
+      }
+      // 마지막 단락으로 묶음의 비용을 정확히 상한에 맞춘다.
+      const rest = LIMIT - total - uSep - 2 * uA;
+      let last = '';
+      for (let a = 0; a * uA <= rest; a++) {
+        if ((rest - uA * a) % uSpace === 0) { last = 'x' + 'a'.repeat(a) + ' '.repeat((rest - uA * a) / uSpace) + 'y'; break; }
+      }
+      if (!last) continue;
+      paras.push(last);
+      const group = paras.join('\n\n');
+      if (group.length > 16000) continue; // 글자 수 상한에 먼저 걸리는 경우는 이 테스트의 대상이 아니다
+      built += 1;
+      expect(chunkText(group + '\n\n' + tail, 4000).map((c) => c.length), `${iter}번째 구성`)
+        .toEqual([group.length, tail.length]);
+    }
+    expect(built, '상한에 정확히 맞는 구성을 충분히 만들지 못했다').toBeGreaterThan(100);
+  });
+
+  it('청크 설정을 올리면 상한도 따라 오른다', () => {
+    const doc = makeApiDoc(200_000);
+    const heaviest = (size: number) => Math.max(...chunkText(doc, size).map((c) => estimateTokens(c)));
+    expect(heaviest(8000)).toBeLessThanOrEqual(8000 * CEILING);
+    expect(heaviest(8000)).toBeGreaterThan(4000 * CEILING);
+  });
+
+  /**
+   * 작은 청크 설정에서의 두 선 (2026-11-30 리뷰).
+   * 토큰 상한은 단락을 **몇 개 묶을지** 정한다. 단락 하나는 라벨 조각 하나의 최악 비용(약 2,730토큰)
+   * 까지 통째로 두고 — 그 속을 자르면 뒤쪽이 `[p.N]` 라벨을 잃는다 — 그보다 크면 설정대로 자른다.
+   */
+  it('작은 설정: 라벨 조각 하나 크기의 빽빽한 단락은 상한을 넘어도 자르지 않는다', () => {
+    const para = '[p.7] ' + rep(TOKEN_SAMPLES.digits_run!, 1500);
+    expect(estimateTokens(para), '전제: 단락 하나가 이 설정의 상한을 넘는다').toBeGreaterThan(1000 * CEILING);
+    expect(chunkText([para, para, para].join('\n\n'), 1000)).toEqual([para, para, para]);
+  });
+
+  it('작은 설정: 그보다 큰 단락은 설정의 상한대로 자른다', () => {
+    const text = rep(TOKEN_SAMPLES.digits_run!, 20_000);
+    const chunks = chunkText(text, 1000);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) expect(estimateTokens(c)).toBeLessThanOrEqual(1000 * CEILING);
+    expect(chunks.join('')).toBe(text);
+  });
+
+  it('아주 작은 청크 설정에서도 조각이 폭증하지 않는다 (글자 수 하한과 같은 방어)', () => {
+    const text = rep(TOKEN_SAMPLES.digits_run!, 5000);
+    for (const size of [1, 3, 10]) {
+      const chunks = chunkText(text, size);
+      // 글자 수 하한이 100자이므로 조각은 많아야 문서 길이 ÷ 100 + 1 이다.
+      expect(chunks.length, `maxChunkSize=${size}`).toBeLessThanOrEqual(Math.ceil(text.length / 100) + 1);
+      expect(chunks.join('')).toBe(text);
+    }
+  });
+});
+
+/**
+ * 통합 요약 단계는 청크 요약들을 이어 붙여 **한 요청**으로 보낸다. 그 글자 수 예산이 종전에는
+ * `설정 × estimateCharsPerToken` 뿐이라, 청크와 똑같은 이유로 넘쳤다 — 요약문은 인용 표기
+ * (`[p.12]`)·숫자·줄바꿈·글머리표가 많아 산문보다 토큰 밀도가 높다.
+ */
+describe('chunkCharLimit · fitsChunkTokenLimit — 한 요청의 두 상한', () => {
+  const denseSummary = '- 2025-10-01 발송 12,840건, 성공 12,511건(97.44%) [p.12]\n'.repeat(400);
+
+  it.each([
+    ['한국어', KO_PARAGRAPH],
+    ['영어', EN_PARAGRAPH],
+  ])('%s: 글자 수 상한은 종전 식(설정 × 글자/토큰 비) 그대로다', (_label, paragraph) => {
+    const text = makeLabeledDoc(paragraph, 40);
+    expect(chunkCharLimit(text, 4000)).toBe(Math.floor(4000 * estimateCharsPerToken(text)));
+  });
+
+  it('밀도가 높은 글은 글자 수 상한 안이어도 토큰 상한을 넘는다 — 그래서 상한이 둘이다', () => {
+    const withinChars = denseSummary.slice(0, chunkCharLimit(denseSummary, 4000));
+    expect(estimateTokens(withinChars)).toBeGreaterThan(4000 * 1.5);
+    expect(fitsChunkTokenLimit(withinChars, 4000)).toBe(false);
+  });
+
+  it('토큰 상한은 정확히 그 값까지 받는다 (한 글자 넘으면 안 받는다)', () => {
+    // 숫자 한 글자 = 1.2토큰 → 5,000자가 정확히 6,000토큰(= 4,000 × 1.5).
+    expect(fitsChunkTokenLimit('7'.repeat(5000), 4000)).toBe(true);
+    expect(fitsChunkTokenLimit('7'.repeat(5000) + ' ', 4000)).toBe(false);
+    // 상한은 설정을 따라간다.
+    expect(fitsChunkTokenLimit('7'.repeat(5000), 2000)).toBe(false);
+    expect(fitsChunkTokenLimit('7'.repeat(5001), 8000)).toBe(true);
+  });
+
+  it('손상된 청크 설정은 기본값(4000)으로 본다', () => {
+    for (const broken of [Number('abc'), -1, 0]) {
+      expect(chunkCharLimit(denseSummary, broken)).toBe(chunkCharLimit(denseSummary, 4000));
+      expect(fitsChunkTokenLimit('7'.repeat(5000), broken)).toBe(true);
+      expect(fitsChunkTokenLimit('7'.repeat(5001), broken)).toBe(false);
+    }
+  });
+
+  it('빈 글에서도 유한한 양수를 낸다', () => {
+    expect(Number.isFinite(chunkCharLimit('', 4000))).toBe(true);
+    expect(chunkCharLimit('', 4000)).toBeGreaterThan(0);
+    expect(fitsChunkTokenLimit('', 4000)).toBe(true);
   });
 });
 

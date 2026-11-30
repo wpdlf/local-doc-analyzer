@@ -41,8 +41,9 @@
  */
 
 /**
- * 선택 가능한 컨텍스트 창. 첫 값은 서버 기본값과 같아야 한다 — 짧은 프롬프트에서 종전과
- * 똑같이 동작해야 메모리·재로드 회귀가 없다.
+ * 선택 가능한 컨텍스트 창. 첫 값은 서버 기본값과 같다 — 출력 상한이 작게 정해진 호출(이미지
+ * 분석: `num_predict` 300)은 여기 앉아 종전과 똑같이 동작한다. 텍스트 생성은 출력 예약
+ * (`OUTPUT_RESERVE_TOKENS`)만으로 이 값을 다 쓰므로 8192 부터 시작한다.
  *
  * ## QA33(H2) — 종전 사다리 `[4096, 8192, 16384]` 의 근거가 실측에서 거짓이었다
  *
@@ -68,6 +69,11 @@
  * 감시견 배율도 4 → 3 으로 내려온다. 재로드는 sticky-max 가 상승 전환만 허용하므로
  * 최대 (버킷 수 − 1) 회로 묶인다.
  *
+ * (2026-11-30 보충) 위 판단은 **산문**에 대해서는 그대로다 — 한국어·영어 산문 청크는 지금도 한
+ * 글자도 줄지 않는다. 다만 표·JSON·숫자가 많은 문서는 같은 글자 수가 두세 배 토큰이라 청크 하나가
+ * 창을 통째로 먹었으므로, 그런 청크에만 걸리는 토큰 상한을 청커에 덧댔다
+ * (`chunker.ts` 의 `CHUNK_TOKEN_CEILING`).
+ *
  * ## 이 관계는 테스트가 지킨다
  *
  * 값의 근거가 다시 조용히 거짓이 되지 않도록, `ollama-context-budget.test.ts` 가 실제
@@ -85,38 +91,170 @@ export const DEFAULT_NUM_CTX = 4096;
 
 /**
  * 출력용 예약 토큰. `num_ctx` 는 입력이 아니라 **입력+출력 총합**의 상한이므로, 입력에만
- * 맞추면 답변이 자라다가 컨텍스트에 걸려 잘린다(그쪽은 `done_reason: 'length'` 로 드러나긴
- * 하지만, 애초에 안 걸리게 하는 게 맞다). 요약 한 편 분량을 넉넉히 잡는다.
+ * 맞추면 답변이 자라다가 컨텍스트에 걸려 잘린다(`done_reason: 'length'`).
+ *
+ * ## 왜 4096 인가 (실측 2026-11-30 — 실문서 요약 청크, 창 24,576 으로 잘림 없이 잰 출력 길이)
+ *
+ *   gemma4:e2b  27건   703 ~ **4,542**토큰   (본문 1,000토큰 남짓인 짧은 입력에서도 최대 2,480)
+ *   gemma3      11건   559 ~ 2,983토큰
+ *
+ * 종전 값 2048 은 gemma3 기준으로도 빠듯했고(11건 중 2건 초과) gemma4 에서는 과반이 넘쳤다 —
+ * 요약이 문장 중간에 끊기고 "AI 출력 한도" 표식이 붙었다. 4096 은 클라우드 세 프로바이더의 출력
+ * 상한(`GENERATE_MAX_OUTPUT_TOKENS`)과 같은 값이라, 네 프로바이더가 요약 한 편에 같은 자리를 준다.
+ *
+ * 실제로 남는 자리는 이보다 크다: 추정 입력에 `SAFETY_FACTOR` 가 곱해져 있고 버킷으로 올림되므로
+ * 기본 청크에서 5,000토큰 이상이 남는다(관측 최대 4,542 를 덮는다). 4096 은 **보장되는 하한**이다.
+ *
+ * ## 치르는 값
+ *
+ * 텍스트 생성은 이제 4096 버킷에 앉지 못한다(예약만으로 다 찬다). 짧은 프롬프트의 창이 4096 →
+ * 8192 로 올라가고, 영어 문서의 기본 요약 청크도 8192 → 12288 로 한 단계 오른다(KV 메모리:
+ * 단계당 gemma3 +0.08GB, llama3.2 +0.67GB). "입력이 짧으면 출력도 짧다" 는 전제로 짧은 프롬프트만
+ * 2048 을 남기는 안도 쟀으나 위 실측이 그 전제를 깼다.
  */
-export const OUTPUT_RESERVE_TOKENS = 2048;
+export const OUTPUT_RESERVE_TOKENS = 4096;
 
 /**
  * 추정 오차 흡수 계수. 아래 추정은 문자 종류 비율로 어림하는 것이라 실제 토크나이저와
  * 어긋난다. **과대추정은 버킷이 흡수하지만 과소추정은 곧 절단**이므로 위쪽으로 여유를 준다.
  */
-const SAFETY_FACTOR = 1.15;
+export const SAFETY_FACTOR = 1.15;
 
-/** CJK(한글·가나·한자) 한 글자당 토큰 수의 역수 — 이 부류는 토큰을 많이 먹는다. */
-const CJK_CHARS_PER_TOKEN = 1.3;
-/** 그 외(라틴 문자·숫자·공백) */
-const OTHER_CHARS_PER_TOKEN = 3.5;
+/**
+ * 글자 부류별 토큰 비용 — **글자 하나가 토큰 몇 개인가**(실측 보정, 2026-11-30 · Ollama 0.40.4).
+ *
+ * ## 왜 부류를 나누는가
+ *
+ * 종전 추정은 "CJK 면 1.3자/토큰, 아니면 3.5자/토큰" 둘뿐이었다. 그런데 실제 토크나이저에서
+ * **숫자·줄바꿈·제어문자는 글자 하나가 거의 토큰 하나**다. 산문에서는 이 차이가 묻히지만 표·JSON·
+ * 날짜가 많은 문서(API 명세서가 전형)에서는 추정이 실측의 **절반 아래**로 내려갔다:
+ *
+ *   실제 파일 10종을 4,000자씩 자른 89조각의 (추정 ÷ 실측) — 1 미만이 과소추정
+ *                    종전  최저 · 10% · 중앙        현행  최저 · 10% · 중앙
+ *   gemma4:e2b            0.31 · 0.44 · 0.70             0.88 · 0.95 · 1.07
+ *   llama3.2              0.32 · 0.45 · 0.78             0.96 · 1.03 · 1.16
+ *   exaone3.5             0.31 · 0.44 · 0.70             0.81 · 0.87 · 1.06
+ *
+ * (gemma3 는 gemma4:e2b 와 토크나이저가 같다. 종전의 최저값들은 아래 "제어문자" 문서에서 나왔다.)
+ * 현행에서 `SAFETY_FACTOR` 를 곱하고도 실측에 못 미치는 조각은 exaone3.5 의 9개뿐이고 전부
+ * `package-lock.json`(해시·URL 덩어리)이다 — 문서 9종에서는 세 모델 모두 0개.
+ *
+ * 추정이 작으면 `num_ctx` 가 작게 잡히고, 그 창을 입력이 다 먹어 **출력이 중간에 끊긴다**
+ * (`done_reason: 'length'`). 심한 청크는 입력만으로 창을 넘겨 앞부분이 조용히 버려졌다
+ * (실측 12,542토큰 vs 선택된 창 12,288).
+ *
+ * ## 값의 근거 (`/api/generate` raw + num_predict:1 의 prompt_eval_count)
+ *
+ *   부류            비용    실측 (gemma4:e2b=gemma3 · llama3.2 · exaone3.5)
+ *   숫자            1.2    숫자열 1.00 · 0.33 · 1.00 — 사이에 낀 구분자(`-` `,` `:` 공백)도 토큰
+ *                          하나씩이라 날짜·금액은 **글자당 1.0** 이다. 그 몫을 숫자에 얹었다
+ *   줄바꿈          1.1    회귀값 1.09 · 1.00 · 1.29 — 줄이 끊기면 앞뒤 낱말의 병합도 깨진다
+ *   한글·가나·한자  0.8    한국어 산문 0.53 · 0.61 · 0.46, 띄어쓰기 없으면 0.80 · 0.86 · 0.72
+ *   ASCII 문장부호  0.6    회귀값 0.53 · 0.48 · 0.59
+ *   그 밖의 문자    0.4    키릴 0.19 · 0.27 · 0.46 / 아랍 0.30 · 0.34 · 0.63 / 태국 0.33 · 0.43 · 0.99
+ *   라틴 문자       0.25   영어 산문 0.18(세 모델 동일), 식별자·약어는 0.25~0.35
+ *   공백·탭         0.2    회귀값 0.17 · 0.21 · 0.12 — 대개 뒤 낱말에 붙는다
+ *   기호·전각·이모지 1.0    기호 0.9~1.4 / 전각 1.0~2.3
+ *   제어문자        1.8    U+0000 하나가 1토큰이고, 뒤따르는 공백도 병합되지 않아 1토큰이 된다.
+ *                          글꼴에 공백 매핑이 없는 PDF 는 공백 자리에 U+0000 이 나온다 — 실문서
+ *                          2종에서 본문의 17%·28% 가 이것이었다
+ *
+ * 표본과 실측값은 `__tests__/token-samples.ts` · `ollama-context.test.ts` 에 있다.
+ *
+ * ## 알려진 한계
+ *
+ * 글자 단위 선형 모델이라 문맥을 못 본다(한 글자짜리 낱말이 늘어선 수식·코드는 60% 수준까지
+ * 낮게 잡힌다). 그리고 **exaone3.5 는 한국어·영어 밖에서 토큰을 훨씬 많이 쓴다**(중국어 글자당 1.43,
+ * 태국어 0.99) — 그 조합까지 덮으려면 다른 모든 모델에서 창이 두 배가 되므로 맞추지 않았다.
+ * 남는 오차는 `SAFETY_FACTOR` 와 버킷 올림, 출력 예약이 흡수한다.
+ */
+const COST_DIGIT = 1.2;
+const COST_NEWLINE = 1.1;
+const COST_CJK = 0.8;
+const COST_PUNCT = 0.6;
+const COST_OTHER_SCRIPT = 0.4;
+const COST_LETTER = 0.25;
+const COST_SPACE = 0.2;
+const COST_SYMBOL = 1.0;
+const COST_CONTROL = 1.8;
 
-const CJK_PATTERN = /[가-힯㄰-㆏ᄀ-ᇿ぀-ゟ゠-ヿ一-鿿]/g;
+/** 글자 하나가 가질 수 있는 가장 큰 비용 — "이 길이의 글이 최악으로 몇 토큰인가" 를 셀 때 쓴다. */
+export const MAX_CHAR_TOKEN_COST = Math.max(
+  COST_DIGIT, COST_NEWLINE, COST_CJK, COST_PUNCT, COST_OTHER_SCRIPT, COST_LETTER, COST_SPACE, COST_SYMBOL, COST_CONTROL,
+);
+
+/**
+ * 비용의 **정수 단위** — 토큰 하나 = 20단위. 위 비용이 전부 0.05 의 배수라 정수로 떨어진다.
+ *
+ * 합을 부동소수로 내면 **더하는 순서에 따라 끝자리가 달라진다**. 청커는 단락을 쌓으며 더한 값과
+ * 완성된 청크를 다시 센 값을 둘 다 쓰는데, 그 둘이 1e-11 쯤 어긋나 "들어간다" 던 묶음이 재검사에서
+ * "넘친다" 로 뒤집혔다 — 마지막 한 글자가 따로 떨어진 청크가 나왔다(리뷰 2026-11-30). 정수로 세면
+ * 순서와 무관하게 값이 같다. 비용을 0.05 배수가 아닌 값으로 바꾸려면 이 단위도 함께 바꿀 것
+ * (`ollama-context.test.ts` 가 지킨다).
+ */
+export const TOKEN_COST_UNITS = 20;
+
+const units = (cost: number): number => Math.round(cost * TOKEN_COST_UNITS);
+const UNITS_CJK = units(COST_CJK);
+const UNITS_OTHER_SCRIPT = units(COST_OTHER_SCRIPT);
+const UNITS_SYMBOL = units(COST_SYMBOL);
+
+/** ASCII 128자의 비용표(정수 단위) — 문자열을 한 번 훑으면서 조회만 하면 되도록 미리 채운다. */
+const ASCII_UNITS: readonly number[] = (() => {
+  const table = new Array<number>(128).fill(units(COST_PUNCT));
+  for (let c = 0; c < 32; c++) table[c] = units(COST_CONTROL);
+  table[127] = units(COST_CONTROL);
+  table[9] = units(COST_SPACE);
+  table[32] = units(COST_SPACE);
+  table[10] = units(COST_NEWLINE);
+  table[13] = units(COST_NEWLINE);
+  for (let c = 48; c <= 57; c++) table[c] = units(COST_DIGIT);
+  for (let c = 65; c <= 90; c++) table[c] = units(COST_LETTER);
+  for (let c = 97; c <= 122; c++) table[c] = units(COST_LETTER);
+  return table;
+})();
+
+/**
+ * UTF-16 코드 유닛 하나의 토큰 비용 — 정수 단위(`TOKEN_COST_UNITS` 분의 1 토큰).
+ *
+ * 코드 유닛 단위라 BMP 밖 글자(이모지 등 서로게이트 쌍)는 두 번 세어 2.0토큰이 된다 — 실측
+ * 0.56~1.43/유닛 범위 안이다.
+ */
+export function charTokenCostUnits(code: number): number {
+  if (code < 128) return ASCII_UNITS[code]!;
+  // 한글 완성형 · 통합 한자 · 가나 · 호환 자모 · 한글 자모
+  if (
+    (code >= 0xAC00 && code <= 0xD7AF) || (code >= 0x4E00 && code <= 0x9FFF)
+    || (code >= 0x3040 && code <= 0x30FF) || (code >= 0x3130 && code <= 0x318F)
+    || (code >= 0x1100 && code <= 0x11FF)
+  ) return UNITS_CJK;
+  // U+2000 아래의 나머지 = 악센트 라틴·그리스·키릴·히브리·아랍·인도계·태국 등 소리글자.
+  if (code < 0x2000) return UNITS_OTHER_SCRIPT;
+  // 그 위 = 일반 문장부호·화살표·수학기호·도형·전각·서로게이트.
+  return UNITS_SYMBOL;
+}
+
+/**
+ * 글의 비용 합 — 정수 단위. 글자별 비용의 합이라 **이어 붙인 문자열의 값 = 각 값의 합**이고,
+ * 정수라 그 등식이 끝자리까지 성립한다. 청커가 단락을 쌓으면서 예산을 셀 때 이 성질을 쓴다.
+ */
+export function estimateTokenCostUnits(text: string): number {
+  let total = 0;
+  for (let i = 0; i < text.length; i++) total += charTokenCostUnits(text.charCodeAt(i));
+  return total;
+}
 
 /**
  * 프롬프트의 토큰 수를 어림한다.
  *
- * `chunker.estimateCharsPerToken` 과 상수가 다른 것은 드리프트가 아니라 **목적이 반대**이기
- * 때문이다: 저쪽은 청크를 자르려고 토큰당 문자 수를 **크게**(=토큰을 적게) 잡아도 되지만,
- * 여기서 토큰을 적게 잡으면 컨텍스트가 모자라 **입력이 잘린다**. 그래서 이쪽은 토큰을 더
- * 많이 세는 방향으로 상수를 잡는다(실측: 한국어 6,000자 = 3,170토큰 = 1.89 chars/token 인데
- * 여기서는 1.3 으로 본다).
+ * 과대추정은 버킷이 흡수하지만 **과소추정은 곧 절단**이다. 그래서 부류별 비용은 세 토크나이저
+ * 실측의 위쪽에 맞췄다(한국어 산문은 실측 1.9자/토큰인데 여기서는 1.5자/토큰쯤으로 본다).
+ * 청커(`chunker.ts`)도 청크의 토큰 상한을 같은 비용표(`estimateTokenCostUnits`)로 센다 — 양쪽이
+ * 같은 자로 재야 "청크는 들어간다고 봤는데 창은 모자란" 어긋남이 생기지 않는다.
  */
 export function estimateTokens(text: string): number {
   if (!text) return 0;
-  const cjk = (text.match(CJK_PATTERN) ?? []).length;
-  const other = text.length - cjk;
-  return Math.ceil(cjk / CJK_CHARS_PER_TOKEN + other / OTHER_CHARS_PER_TOKEN);
+  return Math.ceil(estimateTokenCostUnits(text) / TOKEN_COST_UNITS);
 }
 
 /**
@@ -126,11 +264,12 @@ export function estimateTokens(text: string): number {
  * 그 크기만큼이 그대로 절단분이 된다.
  */
 function requiredTokens(system: string, prompt: string, outputReserve = OUTPUT_RESERVE_TOKENS): number {
-  return Math.ceil(
-    estimateTokens(system) * SAFETY_FACTOR
-    + estimateTokens(prompt) * SAFETY_FACTOR
-    + outputReserve,
-  );
+  return Math.ceil(budgetedInputTokens(system, prompt) + outputReserve);
+}
+
+/** 입력(system + prompt)이 차지할 토큰 — 추정에 안전계수를 곱한, 예산에 쓰는 값. */
+function budgetedInputTokens(system: string, prompt: string): number {
+  return (estimateTokens(system) + estimateTokens(prompt)) * SAFETY_FACTOR;
 }
 
 /**
@@ -207,7 +346,13 @@ export function __resetStickyNumCtxForTest(): void {
  * 있도록 판정만 분리해 내보낸다 — 조용히 나빠지는 것이 이 라운드가 없애려는 바로 그 실패다.
  */
 export function exceedsMaxContext(system: string, prompt: string): boolean {
-  return requiredTokens(system, prompt) > MAX_NUM_CTX;
+  // **입력만** 본다. 종전에는 출력 예약까지 더해 판정했는데, 그러면 입력은 통째로 들어가고 출력
+  // 자리만 예약보다 좁은 구간에서도 "문서 앞부분만 읽었다" 고 알리게 된다 — 사실이 아니다.
+  // 그 구간에서 실제로 날 수 있는 일(출력이 창에 걸림)은 **응답**이 따로 알린다. 모델 계열에 따라
+  // 두 가지다(실측 2026-11-30, Ollama 0.40.4): gemma3·gemma4 는 멈추고 `done_reason: 'length'`,
+  // llama3.2·exaone3.5 는 앞쪽 문맥을 밀어내며 계속 써서 `stop` 으로 끝나되 총 토큰이 창을 넘는다.
+  // 둘 다 ai-service 의 스트림 처리가 읽는다(`detectTruncation` · `detectContextOverflow`).
+  return budgetedInputTokens(system, prompt) > MAX_NUM_CTX;
 }
 
 /**
@@ -219,6 +364,12 @@ export function exceedsMaxContext(system: string, prompt: string): boolean {
  * 스트림을 감시견이 죽인다**(QA20 A-High 가 이미지 분석 단계에서 겪은 것과 같은 클래스).
  *
  * 기준선(4096) 대비 비율을 그대로 쓴다. 상한을 늘린 만큼만 기다린다는 뜻이라 폭주 방어는 유지된다.
+ *
+ * 출력 예약이 4096 이 된 뒤로 텍스트 생성의 가장 작은 창은 8192 다 — 즉 **최소 배율이 2** 다
+ * (무응답 판정: main idle 60 → 120초, 렌더러 IPC 120 → 240초). 배율을 "프롬프트 크기" 기준으로
+ * 다시 잡아 1 로 되돌리는 안은 택하지 않았다: 추정이 실제보다 작을 때 창을 채우는 만큼의 평가
+ * 시간은 여전히 창 크기가 정하고, 되돌리면 한국어 기본 청크(12288)의 상한이 180 → 120초로
+ * **줄어** 정상 스트림을 죽이는 쪽으로 간다. 죽은 스트림을 늦게 알아채는 편이 덜 나쁘다.
  */
 export function numCtxTimeoutScale(numCtx: number): number {
   return Math.max(1, numCtx / DEFAULT_NUM_CTX);

@@ -114,6 +114,11 @@ export const _translations = {
   // 산출물에는 표식이 없어 저장본이 "이 문서의 요약" 으로 보였다. 같은 자리·형식(본문 말미
   // 대괄호 한 줄)을 쓰는 이유도 같다 — 세션에서 다시 연 요약에는 UI 상태가 남지 않는다.
   'summary.inputTruncatedMarker': { ko: '[알림 — 문서가 길어 앞부분만 읽고 작성한 요약입니다. 뒷부분 내용은 포함되지 않았습니다]', en: '[Note — this summary was written from the beginning of the document only; later content is not included]' },
+  // **컨텍스트 창**이 넘친 경우의 표식 — 위와 방향이 반대다. 위는 글자 수 예산으로 문서 **뒤**를 잘라
+  // 낸 경우(커스텀 템플릿·컬렉션 인라인 요약)이고, 창이 넘치면 엔진은 **앞**(시스템 지시문·입력
+  // 앞부분)을 버린다. 종전에는 이 경우에도 위 문구를 달아 저장본이 사실과 반대로 말했다.
+  // 입력만으로 넘친 경우와 생성 중에 넘친 경우(`ai:done` 의 inputTruncated 두 갈래)가 함께 쓴다.
+  'summary.contextOverflowMarker': { ko: '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 요약입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]', en: '[Note — the input exceeded what the model can hold at once, so part of it was dropped while this summary was written. Earlier content or citations may be missing]' },
   // QA35: {range} = formatUnitRange(문서 단위). 요약 본문에 저장되고 교차 요약 입력이 되므로
   // 'p.' 를 쓰지 않는다(CITATION_REGEX 오인) — use-summarize-hook 테스트가 파싱 무해를 고정한다.
   'summary.pageRangeMarker': { ko: '[알림 — 이 요약은 {range}만 대상으로 합니다]', en: '[Note — this summary covers only {range}]' },

@@ -197,6 +197,65 @@ describe('커스텀 템플릿 — 청크+통합 전략', () => {
     expect(M.calls.every((c) => c.customPrompt === '실행 항목만 뽑아줘')).toBe(true);
   });
 
+  // 전체 요약(use-summarize-hook.test)과 같은 결함의 형제 경로 — 통합 예산 계산이 두 곳에 있다.
+  it('통합 호출의 입력은 추정 토큰이 청크 설정의 1.5배를 넘지 않는다', async () => {
+    const { estimateTokens } = await import('../../../shared/ollama-context');
+    const tpl = { ...TPL, strategy: 'chunked' as const };
+    const para = '문단 내용이 길게 이어집니다. '.repeat(40);
+    M.tokens = ['- 2025-10-01 발송 12,840건, 성공 12,511건(97.44%) [p.1]\n'.repeat(60)];
+    useAppStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS, provider: 'ollama', enableImageAnalysis: false,
+        customSummaryTemplates: [tpl], maxChunkSize: 1000,
+      },
+      document: makeDoc({
+        pageCount: 4,
+        pageTexts: Array.from({ length: 4 }, () => `${para}\n\n${para}`),
+        extractedText: para,
+      }),
+      summaryType: `custom:${tpl.id}`,
+    });
+
+    await runSummarize();
+
+    expect(M.calls.length, '청크 요약 여러 번 + 통합 1번').toBeGreaterThan(2);
+    const integration = M.calls[M.calls.length - 1]!;
+    // 생략 표식·말줄임표까지 넣고도 상한 안이다.
+    expect(estimateTokens(integration.text)).toBeLessThanOrEqual(1000 * 1.5);
+  });
+
+  it('통합 호출의 입력: 청크 요약의 밀도가 고르지 않아도 상한을 넘지 않는다', async () => {
+    const { estimateTokens } = await import('../../../shared/ollama-context');
+    const tpl = { ...TPL, strategy: 'chunked' as const };
+    const para = '문단 내용이 길게 이어집니다. '.repeat(40);
+    // 첫 청크의 요약은 길고 성기게, 나머지는 짧고 빽빽하게 — 호출마다 다른 출력을 낸다.
+    const sparse = 'The scheduler picks the next process to run based on its priority. '.repeat(150);
+    const dense = '- 2025-10-01 12,840 97.44% [p.1]\n'.repeat(30);
+    M.tokens = {
+      * [Symbol.iterator]() { yield M.calls.length === 1 ? sparse : dense; },
+    } as unknown as string[];
+    useAppStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS, provider: 'ollama', enableImageAnalysis: false,
+        customSummaryTemplates: [tpl], maxChunkSize: 1000,
+      },
+      document: makeDoc({
+        pageCount: 4,
+        pageTexts: Array.from({ length: 4 }, () => `${para}\n\n${para}`),
+        extractedText: para,
+      }),
+      summaryType: `custom:${tpl.id}`,
+    });
+
+    await runSummarize();
+
+    expect(M.calls.length, '청크 요약 여러 번 + 통합 1번').toBeGreaterThan(2);
+    const integration = M.calls[M.calls.length - 1]!;
+    expect(integration.text, '전제: 성긴 요약과 빽빽한 요약이 함께 들어 있다').toContain('scheduler');
+    expect(integration.text).toContain('12,840');
+    expect(estimateTokens(integration.text)).toBeLessThanOrEqual(1000 * 1.5);
+  });
+
   it('단일 청크 → 통합 단계 생략 (1회 호출)', async () => {
     const tpl = { ...TPL, strategy: 'chunked' as const };
     useTemplate(tpl, makeDoc({ pageTexts: ['짧다'], extractedText: '짧다' }));

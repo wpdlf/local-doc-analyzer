@@ -18,7 +18,7 @@
  * 줄 구조를 건드리지 않고 그대로 치환하면 `\(…\)` 는 인라인, 자기 줄의 `\[…\]` 는 블록이 된다.
  */
 
-import { CITATION_REGEX } from './citation';
+import { CITATION_REGEX, expandMultiPageCitations } from './citation';
 
 /**
  * 펜스 코드블록 경계.
@@ -59,7 +59,11 @@ const CITATION_ONLY_RE = new RegExp(`^${CITATION_REGEX.source}$`, 'i');
 
 function isCitationShaped(content: string): boolean {
   // 내용물은 `\[`…`\]` 사이의 알맹이이므로, 대괄호를 다시 씌워 인용 정규식에 그대로 물린다.
-  return CITATION_ONLY_RE.test(`[${content}]`);
+  const bracketed = `[${content}]`;
+  if (CITATION_ONLY_RE.test(bracketed)) return true;
+  // 여러 쪽 표기(`\[p.47, 48\]`·`\[p.17-23\]`)는 위 정규식에 안 걸린다. 풀리는 모양이면 인용이다 —
+  // 판정을 따로 적지 않고 citation.ts 가 실제로 푸는지를 그대로 묻는다(위와 같은 단일 출처 방침).
+  return expandMultiPageCitations(bracketed) !== bracketed;
 }
 
 /** 열림 구분자 → 닫힘 구분자. */

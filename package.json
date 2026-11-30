@@ -1,6 +1,6 @@
 {
   "name": "local-doc-analyzer",
-  "version": "1.12.0",
+  "version": "1.12.1",
   "description": "로컬 LLM 기반 문서 분석 데스크톱 앱",
   "license": "MIT",
   "main": "./out/main/index.js",
@@ -51,7 +51,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.2.0",
     "@vitest/coverage-v8": "4.1.11",
-    "electron": "^44.5.1",
+    "electron": "^44.11.6",
     "electron-builder": "^26.8.1",
     "electron-vite": "^5.0.0",
     "fflate": "^0.8.3",

@@ -1,6 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { labelParagraphsWithPages, labelChaptersWithPages, truncateChunkSummariesForIntegration } from '../use-summarize';
+import {
+  labelParagraphsWithPages, labelChaptersWithPages, truncateChunkSummariesForIntegration,
+  fitChunkSummariesForIntegration,
+} from '../use-summarize';
 import { parseCitations, CITATION_REGEX } from '../citation';
+import { chunkText, chunkCharLimit } from '../chunker';
+import { estimateTokens } from '../../../shared/ollama-context';
 
 /**
  * use-summarize 오케스트레이션 핵심 — 페이지 라벨링(labelParagraphsWithPages) 단위 테스트.
@@ -80,6 +85,55 @@ describe('labelParagraphsWithPages — 요약 경로 페이지 라벨링', () =>
     expect(segs.every((s) => s.startsWith('[p.2] '))).toBe(true);
   });
 
+  /**
+   * 위 라벨 유지가 **청킹을 거친 뒤에도** 성립하는지 (2026-11-30 리뷰).
+   * 조각마다 라벨을 달아 둬도 청커가 그 조각 한가운데를 자르면 뒤쪽은 다시 라벨이 없고, 모델은 쪽
+   * 번호를 지어낸다(QA23·QA27 이 닫은 바로 그 실패). 청커에 토큰 상한이 생기면서 그 길이 다시
+   * 열렸다: 숫자·제어문자가 많은 조각은 1,500자가 추정 2,700토큰까지 가는데, 상한이 그보다 작은
+   * 설정(청크 크기 1000~1800)에서는 조각이 강제 분할됐다 — 100청크 중 40개가 라벨 없이 나왔다.
+   */
+  it.each([1000, 1500, 2000, 4000, 16000])('밀도 높은 페이지도 청크의 모든 단락이 라벨로 시작한다 (청크 크기 %i)', (size) => {
+    const NUL = String.fromCharCode(0);
+    const pages = [
+      // 숫자·날짜뿐인 표(빈 줄 없음) — 글자 하나가 토큰 하나.
+      Array.from({ length: 300 }, (_, i) => `2025-10-${String((i % 28) + 1).padStart(2, '0')} 12,840 97.44%`).join('\n'),
+      // 글꼴에 공백 매핑이 없는 PDF — 공백 자리에 U+0000 이 나온다.
+      Array.from({ length: 200 }, () => `발송${NUL} 건수${NUL} 통계${NUL} 조회`).join('\n'),
+      // 제어문자뿐인 최악의 페이지.
+      NUL.repeat(4000),
+      // BMP 밖 글자(이모지·확장 한자)뿐인 긴 한 줄 — 글자 하나가 코드 유닛 둘이라, 조각을 "글자 수"
+      // 로 세어 자르면 길이도 비용도 두 배가 된다(재검토 2026-11-30: 1,500자 = 3,000유닛 = 3,000토큰
+      // 이 단락 상한 2,730 을 넘어 한가운데가 잘렸다).
+      // 앞의 한 글자는 자르는 자리가 쌍 한가운데에 오게 하려는 것이다.
+      'x' + String.fromCodePoint(0x1F600).repeat(1600),
+      // 이모지와 제어문자가 섞인 긴 한 줄.
+      (String.fromCodePoint(0x20BB7) + NUL + '7').repeat(900),
+    ];
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code >= 0xD800 && code <= 0xDBFF) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xDC00 && next <= 0xDFFF)) return true;
+          i += 1;
+        } else if (code >= 0xDC00 && code <= 0xDFFF) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const labeled = labelParagraphsWithPages(pages);
+    const chunks = chunkText(labeled, size);
+    for (const chunk of chunks) {
+      for (const para of chunk.split(/\n\n+/)) {
+        expect(/^\[p\.\d+\] /.test(para), `라벨 없는 조각: ${JSON.stringify(para.slice(0, 30))}`).toBe(true);
+        expect(hasLoneSurrogate(para), '서로게이트 쌍이 쪼개졌다 — 깨진 글자가 프롬프트에 들어간다').toBe(false);
+      }
+    }
+    // 잃거나 덧붙은 글자도 없다(조각 한가운데를 잘랐다면 여기서도 어긋난다).
+    expect(chunks.join('\n\n')).toBe(labeled);
+  });
+
   // ─── R35 불변식 가드 ───
 
   it('R35: 멀티페이지 입력에도 범위 라벨 [p.N-M] 을 절대 방출하지 않는다', () => {
@@ -146,6 +200,97 @@ describe('truncateChunkSummariesForIntegration — 통합요약 비례 절단', 
         if (seg.type === 'citation') expect(seg.page).toBe(123);
       }
     }
+  });
+});
+
+/**
+ * 통합 요약 한 요청의 예산 — 청크와 같은 두 상한(글자 수·추정 토큰).
+ *
+ * 토큰 상한은 **글 전체의 평균 밀도**로 글자 수로 바꿔 쓴다(자르는 쪽이 글자 수로 일해서). 그런데
+ * 자르는 쪽은 긴 요약부터 줄이므로, 긴 요약이 성기고 짧은 요약이 빽빽하면 성긴 글자만 빠지고
+ * 빽빽한 글자는 그대로 남아 **줄인 결과가 토큰 상한을 넘는다**(리뷰 2026-11-30). 기본 설정에서
+ * 그 초과는 창을 넘겨 입력 앞부분이 버려지는 크기다.
+ */
+describe('fitChunkSummariesForIntegration — 통합 요약 입력의 두 상한', () => {
+  const LABEL = '[... 이하 생략]';
+  // 길고 성긴 요약 하나 + 짧고 빽빽한 요약 여럿.
+  const sparse = 'The scheduler picks the next process to run based on its priority. '.repeat(150);
+  const dense = Array.from({ length: 30 }, (_, i) =>
+    `- 2025-10-${String((i % 28) + 1).padStart(2, '0')} 12,840 97.44% [p.${i + 1}]`).join('\n');
+
+  it.each([1000, 2000, 4000])('밀도가 고르지 않아도 추정 토큰이 청크 설정의 1.5배를 넘지 않는다 (청크 크기 %i)', (size) => {
+    const scale = size / 1000;
+    const summaries = [sparse.repeat(scale), ...Array.from({ length: 3 * scale }, () => dense)];
+    const once = truncateChunkSummariesForIntegration(summaries, chunkCharLimit(summaries.join('\n\n'), size), LABEL);
+    expect(estimateTokens(once), '전제: 글자 수 예산으로 한 번 줄인 것만으로는 넘는 구성이어야 한다').toBeGreaterThan(size * 1.5 * 1.2);
+
+    const out = fitChunkSummariesForIntegration(summaries, size, LABEL);
+    expect(estimateTokens(out)).toBeLessThanOrEqual(size * 1.5);
+    // 맞추느라 지나치게 깎지도 않는다 — 상한을 거의 다 쓴다.
+    expect(estimateTokens(out)).toBeGreaterThan(size * 1.5 * 0.95);
+    // 모든 청크가 여전히 대표된다(빽빽한 요약의 첫 줄이 청크 수만큼 남는다).
+    expect(out.split('- 2025-10-01').length - 1).toBe(3 * scale);
+    expect(out.endsWith(LABEL)).toBe(true);
+  });
+
+  /**
+   * 반대 모양 — **긴 요약이 빽빽한 쪽**일 때(재검토 2026-11-30). 자르는 쪽은 긴 요약부터 줄이므로
+   * 빽빽한 글자가 먼저 빠져, 종전의 글자 수 예산으로 한 번 줄인 것만으로 토큰 상한 안에 들어온다.
+   * 그런데 평균 밀도로 환산한 예산은 그보다 훨씬 작아 **필요 없이 절반 넘게 깎았다**(상한 6,000 에
+   * 2,502토큰 — 통합 요약이 볼 수 있던 내용의 58% 를 버렸다).
+   */
+  it.each([1000, 4000, 8000])('긴 요약이 빽빽한 쪽이면 글자 수 예산으로 한 번 줄인 결과 그대로다 (청크 크기 %i)', (size) => {
+    const scale = size / 1000;
+    const summaries = ['1234567890'.repeat(500 * scale), ...Array.from({ length: 10 }, () => 'abcdefghij '.repeat(32 * scale))];
+    const once = truncateChunkSummariesForIntegration(summaries, chunkCharLimit(summaries.join('\n\n'), size), LABEL);
+    expect(estimateTokens(once), '전제: 종전 한 번으로 이미 토큰 상한 안').toBeLessThanOrEqual(size * 1.5);
+    expect(once.endsWith(LABEL), '전제: 실제로 줄어든 구성').toBe(true);
+    expect(fitChunkSummariesForIntegration(summaries, size, LABEL)).toBe(once);
+  });
+
+  it('무작위 구성: 늘 상한 안이고, 깎아야 할 때도 상한의 85% 이상은 쓴다', () => {
+    let seed = 20261130;
+    const rand = (): number => {
+      seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const kinds = [
+      (n: number) => '1234567890'.repeat(n),
+      (n: number) => 'abcdefghij '.repeat(n),
+      (n: number) => '운영체제는 프로세스를 관리한다. '.repeat(n),
+      (n: number) => '- 2025-10-01 12,840 97.44% [p.12]\n'.repeat(Math.ceil(n / 3)),
+    ];
+    let tightened = 0;
+    for (let i = 0; i < 150; i++) {
+      const size = [1000, 2000, 4000, 8000][Math.floor(rand() * 4)]!;
+      const count = 2 + Math.floor(rand() * 9);
+      const summaries = Array.from({ length: count }, () =>
+        kinds[Math.floor(rand() * kinds.length)]!(1 + Math.floor(rand() * 60 * (size / 1000))));
+      const once = truncateChunkSummariesForIntegration(summaries, chunkCharLimit(summaries.join('\n\n'), size), LABEL);
+      const out = fitChunkSummariesForIntegration(summaries, size, LABEL);
+      expect(estimateTokens(out), `${i}번째 구성`).toBeLessThanOrEqual(size * 1.5);
+      if (estimateTokens(once) <= size * 1.5) {
+        expect(out, `${i}번째 구성 — 한 번으로 들어가는데 더 깎았다`).toBe(once);
+      } else {
+        tightened += 1;
+        expect(estimateTokens(out), `${i}번째 구성 — 지나치게 깎았다`).toBeGreaterThan(size * 1.5 * 0.85);
+      }
+    }
+    expect(tightened, '깎아야 하는 구성이 충분히 섞이지 않았다').toBeGreaterThan(20);
+  });
+
+  it('예산 안이면 손대지 않는다', () => {
+    expect(fitChunkSummariesForIntegration(['A', 'B', 'C'], 4000, LABEL)).toBe('A\n\nB\n\nC');
+  });
+
+  it('산문 요약은 글자 수 예산으로 한 번 줄인 결과 그대로다 (토큰 상한이 물지 않는다)', () => {
+    const prose = Array.from({ length: 6 }, (_, i) => `${i + 1}부. ` + '운영체제는 프로세스와 스레드를 관리한다. '.repeat(120));
+    const once = truncateChunkSummariesForIntegration(prose, chunkCharLimit(prose.join('\n\n'), 1000), LABEL);
+    expect(estimateTokens(once), '전제: 한 번 줄인 것으로 이미 상한 안').toBeLessThanOrEqual(1500);
+    expect(once.endsWith(LABEL), '전제: 실제로 줄어든 구성').toBe(true);
+    expect(fitChunkSummariesForIntegration(prose, 1000, LABEL)).toBe(once);
   });
 });
 

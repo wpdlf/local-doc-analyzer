@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { deflateRawSync } from 'node:zlib';
 import { deflateSync, Inflate } from 'fflate';
 import { TAG, parseRecords, buildTree, inflateBudgeted, readParaText, ctrlIdAt, stripPua } from '../hwp-records';
 import { T, serialize, para, table, cell } from '../../../../../test/fixtures/hwp-builder';
@@ -12,6 +13,9 @@ const u16s = (...units: number[]) => {
   units.forEach((u, i) => { b[i * 2] = u & 0xff; b[i * 2 + 1] = u >>> 8; });
   return b;
 };
+// 큰 바이트 배열의 toEqual 은 원소마다 재귀 비교라 200KB 한 번에 0.25초가 든다(커버리지 계측 아래 CI 에서는
+// 1초 이상 — 아래 무압축 블록 테스트가 2.8초까지 갔다). 길이와 바이트가 같은지만 보면 되는 자리에 쓴다.
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 let seed = 1;
 // xorshift32 — LCG 상위 바이트는 규칙이 남아 100KB 가 16KB 미만으로 압축된다
 const noise = (n: number) => Uint8Array.from({ length: n }, () => {
@@ -76,7 +80,10 @@ describe('inflateBudgeted — 문서 전체 누적 예산', () => {
   });
 
   it('압축 폭탄은 다 풀기 전에 멈춘다', () => {
-    const bomb = deflateSync(new Uint8Array(50_000_000));
+    // 폭탄은 네이티브 zlib 으로 만든다(같은 raw deflate). fflate 의 JS 압축은 커버리지 계측 아래에서 6배
+    // 느려져(로컬 0.2 → 1.2초, CI 2.6~5.1초) 이 테스트 시간의 90% 를 **검사 대상이 아닌 준비**가 썼고,
+    // 기본 제한 5초를 넘겨 커버리지 게이트를 깼다. 네이티브는 계측과 무관하게 0.07초다.
+    const bomb = new Uint8Array(deflateRawSync(new Uint8Array(50_000_000)));
     const budget = { remaining: 1_000_000 };
     expect(codeOf(() => inflateBudgeted(bomb, budget))).toBe('DOC_TOO_LARGE');
     expect(budget.remaining).toBeGreaterThan(-20_000_000); // 50MB 를 다 푼 뒤가 아니다
@@ -120,8 +127,8 @@ describe('inflateBudgeted — 문서 전체 누적 예산', () => {
     const z = deflateSync(src, { level: 0 });
     const padded = new Uint8Array(z.length + 100_000);
     padded.set(z, 0);
-    expect(inflateBudgeted(z, { remaining: 1_000_000 })).toEqual(src);
-    expect(inflateBudgeted(padded, { remaining: 1_000_000 })).toEqual(src);
+    expect(sameBytes(inflateBudgeted(z, { remaining: 1_000_000 }), src)).toBe(true);
+    expect(sameBytes(inflateBudgeted(padded, { remaining: 1_000_000 }), src)).toBe(true);
   });
 
   it('deflate 가 아니면 DOC_CORRUPT', () => {
