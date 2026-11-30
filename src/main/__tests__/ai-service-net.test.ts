@@ -33,8 +33,9 @@ import {
   finalizeVisionResult,
 } from '../ai-service';
 import {
-  resolveNumCtx, estimateTokens, __resetStickyNumCtxForTest,
+  resolveNumCtx, estimateTokens, numCtxTimeoutScale, __resetStickyNumCtxForTest,
 } from '../../shared/ollama-context';
+import { STREAM_IDLE_TIMEOUT_MS } from '../../shared/constants';
 
 function makeReq() {
   const req = new EventEmitter() as EventEmitter & {
@@ -223,6 +224,36 @@ describe('analyzeImage (callVision → httpPost)', () => {
     respond(M.httpRequest, 200, { response: '차트 분석 https://x.com 결과' });
     const r = await analyzeImage('iVBORimg', 'ollama', 'llava', 'http://localhost:11434', undefined);
     expect(r).toBe('차트 분석 [URL 제거됨] 결과');
+  });
+
+  /**
+   * Vision 요청의 창. 이미지 몫(2,048토큰)은 프롬프트 추정에 얹어 세므로(`'x'` 를 이어 붙인다)
+   * **추정식이 바뀌면 이 창이 조용히 달라진다** — 2026-11-30 에 추정식을 갈아 끼울 때 이 값을
+   * 지키는 테스트가 하나도 없었다.
+   *  - 이미지 분석(num_predict 300): 서버 기본값과 같은 4096 에 앉는다(쓰지 않을 메모리를 안 잡는다).
+   *  - OCR(num_predict 2000): 이미지 + 출력이 4096 을 넘으므로 8192. 여기서 잘린 결과는 문서
+   *    텍스트로 세션에 굳는다.
+   */
+  it.each([
+    ['이미지 분석', analyzeImage, 300, 4096],
+    ['OCR', analyzeImageForOcr, 2000, 8192],
+  ] as const)('ollama %s 요청은 num_predict %i · num_ctx %i 를 싣는다', async (_label, call, numPredict, numCtx) => {
+    let sent: ReturnType<typeof makeReq> | null = null;
+    M.httpRequest.mockImplementation((_opts: unknown, cb: (r: unknown) => void) => {
+      const req = makeReq();
+      sent = req;
+      queueMicrotask(() => {
+        const res = makeRes({ statusCode: 200 });
+        cb(res);
+        queueMicrotask(() => { res.emit('data', Buffer.from(JSON.stringify({ response: '결과' }))); res.emit('end'); });
+      });
+      return req;
+    });
+    await call('iVBORimg', 'ollama', 'llava', 'http://localhost:11434', undefined);
+    const written = (sent as unknown as ReturnType<typeof makeReq>).write.mock.calls.map((c) => String(c[0])).join('');
+    const body = JSON.parse(written) as { options: { num_ctx: number; num_predict: number } };
+    expect(body.options.num_predict).toBe(numPredict);
+    expect(body.options.num_ctx).toBe(numCtx);
   });
 
   it('claude vision — content[0].text 추출', async () => {
@@ -544,8 +575,11 @@ describe('generate → streamRequest (스트리밍)', () => {
     //    `resolveNumCtx('', user)` 뮤테이션을 통과시켰다.
     //  - 두 번째 시도(6,300자)는 문장에 `CPU`·공백·마침표가 섞여 실효 토큰이 3,933 로 낮아져
     //    역시 양쪽 다 8192 였다. 추정식이 비-CJK 를 3.5자/토큰으로 보기 때문이다.
-    // 순수 한글 6,000자여야 system 포함 16384 / 제외 8192 로 갈린다.
-    const big = '운영체제는프로세스와스레드를관리하며스케줄링정책에따라실행순서를정한다'.repeat(200).slice(0, 6000);
+    //  - 세 번째(순수 한글 6,000자)는 system 포함 16384 / 제외 8192 로 갈렸으나, 추정식과 출력
+    //    예약이 바뀐 뒤(2026-11-30) 양쪽 다 12288 이 됐다.
+    // 지금은 순수 한글 4,000자(추정 3,200토큰)다: system 제외 8192 / 포함 12288. 이 갈림은 아래
+    // 마지막 단언이 직접 확인하므로, 다시 어긋나면 테스트가 스스로 알린다.
+    const big = '운영체제는프로세스와스레드를관리하며스케줄링정책에따라실행순서를정한다'.repeat(200).slice(0, 4000);
     await generate('req-ctx', { text: big, type: 'full', provider: 'ollama', model: 'llama3', ollamaBaseUrl: 'http://localhost:11434' }, undefined, makeWin() as never);
 
     const written = (sentReq as unknown as ReturnType<typeof makeReq>).write.mock.calls
@@ -565,6 +599,11 @@ describe('generate → streamRequest (스트리밍)', () => {
       .toBe(resolveNumCtx(parsed.system ?? '', parsed.prompt ?? ''));
     // system 이 실제로 무게를 갖는 크기여야 위 단언이 system 미계수를 잡는다(공허 방지).
     expect(estimateTokens(parsed.system ?? '')).toBeGreaterThan(300);
+    // 그리고 그 무게가 **버킷을 가르는** 크기여야 한다. 위 주석의 두 번이 모두 "system 을 빼도 같은
+    // 버킷" 이라 뮤테이션을 통과시킨 사례인데, 추정식·출력 예약이 바뀔 때마다 같은 일이 조용히
+    // 재발한다(2026-11-30 에 실제로 재발 — 6,000자가 양쪽 다 12288 이 됐다). 주석 대신 단언으로 둔다.
+    expect(resolveNumCtx('', parsed.prompt ?? ''), 'system 을 빼도 같은 버킷이다 — 본문 크기를 다시 골라야 한다')
+      .not.toBe(resolveNumCtx(parsed.system ?? '', parsed.prompt ?? ''));
   });
 
   it('프롬프트가 커지면 num_ctx 도 올라간다 (상수 고정 검출)', async () => {
@@ -597,11 +636,13 @@ describe('generate → streamRequest (스트리밍)', () => {
    * 정상 스트림이 죽는다(QA20 A-High 와 같은 클래스). 큰 프롬프트에서 기준선 60초가 지나도
    * 살아 있어야 한다.
    */
-  it('창이 커지면 idle 상한도 함께 늘어난다 (60초에 정상 스트림이 죽지 않는다)', async () => {
+  it('창이 커지면 idle 상한도 함께 늘어난다 (가장 큰 창은 기준선의 4배까지 기다린다)', async () => {
     vi.useFakeTimers();
     try {
+      let sentReq: ReturnType<typeof makeReq> | null = null;
       M.httpRequest.mockImplementation((_opts: unknown, cb: (r: unknown) => void) => {
         const req = makeReq();
+        sentReq = req;
         queueMicrotask(() => { cb(makeRes({ statusCode: 200 })); }); // 헤더만, 데이터 없음
         return req;
       });
@@ -610,13 +651,22 @@ describe('generate → streamRequest (스트리밍)', () => {
       const p = generate('rq-idle', { text: big, type: 'full', provider: 'ollama', model: 'llama3', ollamaBaseUrl: 'http://localhost:11434' }, undefined, win as never);
       const settled = p.then(() => 'ok').catch(() => 'failed');
 
-      // 기준선(60초)을 넘겨도 아직 살아 있어야 한다 — 이 프롬프트는 창이 4배로 열린다.
-      await vi.advanceTimersByTimeAsync(70_000);
+      // 이 프롬프트는 가장 큰 창(16384)으로 열린다 — 상한은 기준선의 4배(240초)다.
+      await vi.advanceTimersByTimeAsync(0);
+      const body = (sentReq as unknown as ReturnType<typeof makeReq>).write.mock.calls.map((c) => String(c[0])).join('');
+      const numCtx = (JSON.parse(body) as { options: { num_ctx: number } }).options.num_ctx;
+      expect(numCtx, '전제: 최상위 버킷이어야 "창 비례" 가 드러난다').toBe(16384);
+      const idleMs = Math.round(STREAM_IDLE_TIMEOUT_MS * numCtxTimeoutScale(numCtx));
+      expect(idleMs).toBe(240_000);
+
+      // 상한 **직전까지** 살아 있어야 한다. 종전에는 70초만 봤는데, 출력 예약이 4096 이 된 뒤로는
+      // 가장 작은 창도 배율이 2(120초)라 "배율이 창을 따라가지 않고 2 로 굳은" 구현도 통과했다.
+      await vi.advanceTimersByTimeAsync(idleMs - 1000);
       expect(await Promise.race([settled, Promise.resolve('pending')]),
-        'idle 상한이 기준선 그대로다 — 정상 스트림을 감시견이 죽인다').toBe('pending');
+        'idle 상한이 창을 따라 늘지 않았다 — 정상 스트림을 감시견이 죽인다').toBe('pending');
 
       // 스케일된 상한을 넘기면 정상적으로 실패한다(폭주 방어는 유지되어야 한다).
-      await vi.advanceTimersByTimeAsync(200_000);
+      await vi.advanceTimersByTimeAsync(1000);
       expect(await settled).toBe('failed');
     } finally {
       vi.useRealTimers();
@@ -659,6 +709,76 @@ describe('generate → streamRequest (스트리밍)', () => {
     await generate('rq-ok', { text: '짧은 문서', type: 'full', provider: 'ollama', model: 'llama3', ollamaBaseUrl: 'http://localhost:11434' }, undefined, win as never);
     const doneCall = win.webContents.send.mock.calls.find((c) => c[0] === 'ai:done');
     expect(doneCall![2]).toBeUndefined();
+  });
+
+  /**
+   * 응답에서 읽는 넘침 (실측 2026-11-30, Ollama 0.40.4).
+   * 생성 **도중** 창이 차면 모델 계열에 따라 둘로 갈린다:
+   *   gemma3 · gemma4      → 거기서 멈추고 `done_reason: 'length'` (출력 절단 — detectTruncation 이 잡는다)
+   *   llama3.2 · exaone3.5 → 멈추지 않고 **앞쪽 문맥을 밀어내며 계속 쓴다.** `done_reason` 은 'stop' 이고,
+   *                          대신 `prompt_eval_count + eval_count` 가 창을 넘는다
+   *                          (창 1024 에 61 + 4,121 = 4,182 / 창 2048 에 55 + 2,043 = 2,098).
+   * 뒤쪽은 요청 시점에는 알 수 없다(출력이 얼마나 길지 모른다) — 끝난 뒤의 두 숫자가 유일한 신호다.
+   * 밀려난 것은 프롬프트의 앞부분이므로 입력 절단과 같은 표식(inputTruncated)으로 올린다.
+   */
+  describe('생성 중 컨텍스트 넘침 (context shift)', () => {
+    /** 마지막 줄을 요청의 num_ctx 에 맞춰 지어 보내고, ai:done 의 메타를 돌려준다. */
+    const finish = async (
+      id: string,
+      final: (numCtx: number) => Record<string, unknown>,
+      trailingNewline = true,
+    ): Promise<unknown> => {
+      let numCtx = 0;
+      M.httpRequest.mockImplementation((_opts: unknown, cb: (r: unknown) => void) => {
+        const req = makeReq();
+        queueMicrotask(() => {
+          const body = req.write.mock.calls.map((c) => String(c[0])).join('');
+          numCtx = (JSON.parse(body) as { options: { num_ctx: number } }).options.num_ctx;
+          const res = makeRes({ statusCode: 200 });
+          cb(res);
+          queueMicrotask(() => {
+            const last = JSON.stringify({ done: true, ...final(numCtx) }) + (trailingNewline ? '\n' : '');
+            res.emit('data', Buffer.from('{"response":"x"}\n' + last));
+            res.emit('end');
+          });
+        });
+        return req;
+      });
+      const win = makeWin();
+      await generate(id, { text: '짧은 문서', type: 'full', provider: 'ollama', model: 'llama3', ollamaBaseUrl: 'http://localhost:11434' }, undefined, win as never);
+      const doneCall = win.webContents.send.mock.calls.find((c) => c[0] === 'ai:done');
+      expect(doneCall, 'ai:done 이 오지 않았다').toBeDefined();
+      expect(numCtx, '전제: 요청에 num_ctx 가 실렸다').toBeGreaterThan(0);
+      return doneCall![2];
+    };
+
+    it('총 토큰이 창을 넘었으면 done_reason 이 stop 이어도 inputTruncated 를 싣는다', async () => {
+      const meta = await finish('rq-shift', (n) => ({ done_reason: 'stop', prompt_eval_count: 61, eval_count: n }));
+      expect(meta, '앞쪽 문맥이 밀려났는데 표식이 없다 — 사용자는 모른다').toEqual({ inputTruncated: true });
+    });
+
+    it('창 안에서 끝났으면 싣지 않는다 (짝 — 늘 켜지면 위 단언이 공허하다)', async () => {
+      const meta = await finish('rq-fit', (n) => ({ done_reason: 'stop', prompt_eval_count: 61, eval_count: n - 61 }));
+      expect(meta).toBeUndefined();
+    });
+
+    it('창에 닿아 length 로 끝난 것은 출력 절단이다 — 입력 표식은 싣지 않는다', async () => {
+      const meta = await finish('rq-len', (n) => ({ done_reason: 'length', prompt_eval_count: 52, eval_count: n - 52 }));
+      expect(meta).toEqual({ truncated: true });
+    });
+
+    it.each([
+      ['토큰 수가 없는 응답', {}],
+      ['숫자가 아닌 토큰 수', { prompt_eval_count: '99999', eval_count: null }],
+    ] as Array<[string, Record<string, unknown>]>)('%s 은 넘침으로 보지 않는다', async (_name, counts) => {
+      const meta = await finish('rq-nocount', () => ({ done_reason: 'stop', ...counts }));
+      expect(meta).toBeUndefined();
+    });
+
+    it('마지막 줄이 개행 없이 끝나도(버퍼 잔여) 넘침을 놓치지 않는다', async () => {
+      const meta = await finish('rq-tail', (n) => ({ done_reason: 'stop', prompt_eval_count: 61, eval_count: n }), false);
+      expect(meta).toEqual({ inputTruncated: true });
+    });
   });
 
   // QA32(A-1): 하강 전환은 이득 없이 2.8초 재로드만 만든다. 큰 요청 뒤의 작은 요청은
@@ -844,20 +964,39 @@ describe('generate → streamRequest (스트리밍)', () => {
     expect(__activeRequestCount()).toBe(0);
   });
 
-  it('60초 무응답(idle) → streamNoResponse reject + ai:done 미전송', async () => {
+  /**
+   * idle 상한 = 60초 × 창 배율(`numCtxTimeoutScale`). 배율은 **요청에 실제로 실린 num_ctx** 에서
+   * 나오므로 여기서도 body 에서 읽어 계산한다 — 초 단위 숫자를 못박아 두면 창 정책이 바뀔 때
+   * 테스트가 엉뚱한 이유로 깨진다(출력 예약을 4096 으로 올리자 가장 작은 창이 4096 → 8192 가 되어
+   * "60초" 로 적어 둔 이 테스트가 타임아웃으로 죽었고, fake timer 가 남아 뒤 테스트까지 끌고 갔다).
+   */
+  it('무응답(idle) → 상한에 정확히 streamNoResponse reject + ai:done 미전송', async () => {
     vi.useFakeTimers();
     try {
+      let sentReq: ReturnType<typeof makeReq> | null = null;
       M.httpRequest.mockImplementation((_o: unknown, cb: (r: unknown) => void) => {
         const req = makeReq();
-        // 응답 헤더만 도착하고 data/end 가 오지 않아 idle timer(60s) 가 발화하는 시나리오.
+        sentReq = req;
+        // 응답 헤더만 도착하고 data/end 가 오지 않아 idle timer 가 발화하는 시나리오.
         queueMicrotask(() => { cb(makeRes({ statusCode: 200 })); });
         return req;
       });
       const win = makeWin();
       const p = generate('idle1', { text: 'x', type: 'full', provider: 'ollama', model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, undefined, win as never);
-      // rejection 핸들러를 타이머 전진 전에 부착 — 60s 발화가 unhandled 로 뜨는 창 제거.
+      // rejection 핸들러를 타이머 전진 전에 부착 — 발화가 unhandled 로 뜨는 창 제거.
       const assertion = expect(p).rejects.toMatchObject({ errorKey: 'streamNoResponse' });
-      await vi.advanceTimersByTimeAsync(60000);
+      const settled = p.then(() => 'ok').catch(() => 'failed');
+
+      await vi.advanceTimersByTimeAsync(0);
+      const body = (sentReq as unknown as ReturnType<typeof makeReq>).write.mock.calls.map((c) => String(c[0])).join('');
+      const numCtx = (JSON.parse(body) as { options: { num_ctx: number } }).options.num_ctx;
+      const idleMs = Math.round(STREAM_IDLE_TIMEOUT_MS * numCtxTimeoutScale(numCtx));
+      // 짧은 프롬프트의 실제 값을 못박는다 — 출력 예약(4096)이 들어가므로 창은 8192, 상한은 120초.
+      expect(idleMs).toBe(120_000);
+
+      await vi.advanceTimersByTimeAsync(idleMs - 1000);
+      expect(await Promise.race([settled, Promise.resolve('pending')]), '상한 전에 끊겼다').toBe('pending');
+      await vi.advanceTimersByTimeAsync(1000);
       await assertion;
       expect(win.webContents.send).not.toHaveBeenCalledWith('ai:done', 'idle1');
       expect(__activeRequestCount()).toBe(0);

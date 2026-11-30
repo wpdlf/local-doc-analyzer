@@ -230,15 +230,37 @@ describe('useSummarize — 전체 요약', () => {
     await runSummarize();
     const st = useAppStore.getState();
     expect(st.summary?.content).toContain('핵심 요약');
-    expect(st.summary?.content).toContain(t('summary.inputTruncatedMarker'));
-    expect(st.summaryStream).toContain(t('summary.inputTruncatedMarker'));
+    expect(st.summary?.content).toContain(t('summary.contextOverflowMarker'));
+    expect(st.summaryStream).toContain(t('summary.contextOverflowMarker'));
     // 출력 절단과 섞이지 않는다 — 회복 수단이 다르므로 표식도 갈려야 한다.
     expect(st.summary?.content).not.toContain(t('summary.outputLimitMarker'));
   });
 
+  // 재검토 2026-11-30: 컨텍스트 초과에 "문서가 길어 **앞부분만** 읽고… **뒷부분**은 포함되지 않았다"
+  // 는 표식을 달고 있었다. 실제로는 정반대다 — 창이 넘치면 엔진은 **앞쪽**(시스템 지시문·문서 앞부분)
+  // 을 버린다. 그 문구는 글자 수 예산으로 문서 뒤를 잘라 낸 경우(커스텀 템플릿·컬렉션 인라인 요약)의
+  // 것이라 거기에만 쓰고, 컨텍스트 초과에는 사실대로 적은 표식을 따로 단다.
+  it('컨텍스트 초과 표식은 "앞부분만 읽었다" 고 말하지 않는다', async () => {
+    M.inputTruncated = true;
+    await runSummarize();
+    const content = useAppStore.getState().summary?.content ?? '';
+    expect(content).not.toContain(t('summary.inputTruncatedMarker'));
+    for (const lang of ['ko', 'en'] as const) {
+      useAppStore.setState((s) => ({ settings: { ...s.settings, uiLanguage: lang } }));
+      const marker = t('summary.contextOverflowMarker');
+      expect(marker, `${lang}: 미정의 키`).not.toBe('contextOverflowMarker');
+      expect(marker.startsWith('[') && marker.endsWith(']'), `${lang}: 본문 말미 대괄호 한 줄 규약`).toBe(true);
+      expect(marker).not.toContain('\n');
+      expect(marker).not.toBe(t('summary.inputTruncatedMarker'));
+      expect(parseCitations(marker).some((seg) => seg.type === 'citation'), `${lang}: 인용으로 파싱된다`).toBe(false);
+    }
+  });
+
   it('정상 완주 → 입력 절단 마커가 붙지 않는다', async () => {
     await runSummarize();
-    expect(useAppStore.getState().summary?.content).not.toContain(t('summary.inputTruncatedMarker'));
+    const content = useAppStore.getState().summary?.content ?? '';
+    expect(content).not.toContain(t('summary.inputTruncatedMarker'));
+    expect(content).not.toContain(t('summary.contextOverflowMarker'));
   });
 
   it('유의미한 텍스트 없음 → PDF_NO_TEXT', async () => {
@@ -257,6 +279,61 @@ describe('useSummarize — 전체 요약', () => {
     expect(useAppStore.getState().summaryStream).toContain('통합 요약');
     // 청크 요약 + 통합(full) 호출 — 2회 이상
     expect(M.summarizeCalls.length).toBeGreaterThan(1);
+  });
+
+  /**
+   * 통합 호출의 입력도 청크와 같은 토큰 상한을 따른다 (2026-11-30).
+   * 종전 예산은 `설정 × estimateCharsPerToken`(한글 비율로 정한 글자 수)뿐이었다. 청크 요약은
+   * 인용 표기·숫자·줄바꿈이 많아 그 글자 수가 설정의 두세 배 토큰이 되고, 통합 요약 — 사용자가
+   * 가장 먼저 읽는 부분 — 이 창에 걸려 끊겼다.
+   */
+  it('통합 호출의 입력은 추정 토큰이 청크 설정의 1.5배를 넘지 않는다', async () => {
+    const { estimateTokens } = await import('../../../shared/ollama-context');
+    const para = '문단 내용이 길게 이어집니다. '.repeat(40);
+    // 청크 요약이 숫자·인용투성이로 길게 나오는 상황(API 명세서 요약의 전형).
+    M.tokens = ['- 2025-10-01 발송 12,840건, 성공 12,511건(97.44%) [p.1]\n'.repeat(60)];
+    useAppStore.setState({
+      settings: { ...DEFAULT_SETTINGS, provider: 'ollama', maxChunkSize: 1000, summaryLanguage: 'ko' },
+      document: makeDoc({
+        pageCount: 4,
+        pageTexts: Array.from({ length: 4 }, () => `${para}\n\n${para}`),
+        extractedText: para,
+      }),
+    });
+    await runSummarize();
+    const integration = M.summarizeCalls[M.summarizeCalls.length - 1]!;
+    expect(M.summarizeCalls.length, '청크 요약 여러 번 + 통합 1번').toBeGreaterThan(2);
+    expect(integration.text).toContain('파트별 요약');
+    // 지시문(첫 문단)을 뺀 본문 — 생략 표식·말줄임표까지 넣고도 상한 안이다.
+    const body = integration.text.slice(integration.text.indexOf('\n\n') + 2);
+    expect(estimateTokens(body)).toBeLessThanOrEqual(1000 * 1.5);
+  });
+
+  it('통합 호출의 입력: 청크 요약의 밀도가 고르지 않아도 상한을 넘지 않는다', async () => {
+    const { estimateTokens } = await import('../../../shared/ollama-context');
+    const para = '문단 내용이 길게 이어집니다. '.repeat(40);
+    // 첫 청크의 요약은 길고 성기게, 나머지는 짧고 빽빽하게 — 호출마다 다른 출력을 낸다.
+    const sparse = 'The scheduler picks the next process to run based on its priority. '.repeat(150);
+    const dense = '- 2025-10-01 12,840 97.44% [p.1]\n'.repeat(30);
+    M.tokens = {
+      * [Symbol.iterator]() { yield M.summarizeCalls.length === 1 ? sparse : dense; },
+    } as unknown as string[];
+    useAppStore.setState({
+      settings: { ...DEFAULT_SETTINGS, provider: 'ollama', maxChunkSize: 1000, summaryLanguage: 'ko' },
+      document: makeDoc({
+        pageCount: 4,
+        pageTexts: Array.from({ length: 4 }, () => `${para}\n\n${para}`),
+        extractedText: para,
+      }),
+    });
+    await runSummarize();
+    const integration = M.summarizeCalls[M.summarizeCalls.length - 1]!;
+    expect(M.summarizeCalls.length, '청크 요약 여러 번 + 통합 1번').toBeGreaterThan(2);
+    expect(integration.text).toContain('파트별 요약');
+    const body = integration.text.slice(integration.text.indexOf('\n\n') + 2);
+    expect(body, '전제: 성긴 요약과 빽빽한 요약이 함께 들어 있다').toContain('scheduler');
+    expect(body).toContain('12,840');
+    expect(estimateTokens(body)).toBeLessThanOrEqual(1000 * 1.5);
   });
 
   it('후처리: 대화형 멘트 제거 + 인용 정규화 후 저장', async () => {

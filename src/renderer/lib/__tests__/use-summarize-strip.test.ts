@@ -96,6 +96,17 @@ describe('stripConversationalText — 대화형 멘트 제거', () => {
       expect(stripConversationalText(line)).toBe(line); // 인용+내용 소실 방지
     });
 
+    // 2026-11: 여러 쪽 표기는 종전 정규식에 인용으로 안 보여, 대화체 패턴에 걸린 본문 줄이
+    // 근거째 지워졌다(`[p.47]` 이면 남고 `[p.47, 48]` 이면 사라지는 비대칭).
+    it('여러 쪽 인용 [p.N, M] 을 담은 라인도 본문으로 보고 보존한다', () => {
+      for (const line of [
+        'In conclusion, the gateway retries three times [p.47, 48].',
+        '이 문서는 인증 절차를 설명해 드리겠습니다[p.17-23]',
+      ]) {
+        expect(stripConversationalText(line), line).toBe(line);
+      }
+    });
+
     it('콜론 인트로 "…다루고 있습니다:" 는 여전히 제거한다', () => {
       const input = '핵심 본문입니다.\n다음 주제를 다루고 있습니다:';
       expect(stripConversationalText(input)).toBe('핵심 본문입니다.');

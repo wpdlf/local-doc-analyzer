@@ -3,8 +3,8 @@ import { useAppStore, isDocSwapPending } from './store';
 import { t } from './i18n';
 import { PROVIDER_LABELS, isCustomSummaryType } from '../types';
 import { AiClient } from './ai-client';
-import { chunkText, chunkChapters, estimateCharsPerToken } from './chunker';
-import { normalizeCitationPlacement, stripTrailingPartialCitation, CITATION_REGEX, formatPromptPageLabel, formatUnitRange } from './citation';
+import { chunkText, chunkChapters, chunkCharLimit, fitsChunkTokenLimit, MAX_LABELED_SEGMENT } from './chunker';
+import { normalizeCitationPlacement, stripTrailingPartialCitation, CITATION_REGEX, formatPromptPageLabel, formatUnitRange, expandMultiPageCitations } from './citation';
 import { enrichDocumentWithImages } from './enrich-doc';
 import { slicePdfDocumentByPageRange, isFullRange } from './page-range';
 import {
@@ -120,25 +120,46 @@ export function labelChaptersWithPages<T extends { text: string; startPage: numb
 }
 
 /**
- * 라벨 1개가 감당할 최대 본문 길이. 청크 예산(기본 4000토큰 × 한글 1.5자/토큰 = 6000자)보다
- * 넉넉히 작아야 **모든 청크가 최소 하나의 라벨을 포함**한다. 표 행·문장이 잘리지 않도록
- * 줄 경계를 우선 사용하고, 그래도 초과하면(줄바꿈 없는 거대 텍스트) 하드 절단한다.
+ * 긴 단락을 라벨 1개가 감당할 길이(`MAX_LABELED_SEGMENT` — 값과 근거는 chunker.ts)의 조각으로
+ * 나눈다. 표 행·문장이 잘리지 않도록 줄 경계를 우선 사용하고, 그래도 초과하면(줄바꿈 없는
+ * 거대 텍스트) 하드 절단한다. 상수가 청커에 있는 이유: 청커가 **이 조각 하나는 토큰 상한으로
+ * 자르지 않기** 위해 그 길이를 알아야 한다(따로 적으면 한쪽만 바뀌어 라벨 없는 조각이 다시 생긴다).
  */
-const MAX_LABELED_SEGMENT = 1500;
+/**
+ * 긴 한 줄을 `maxUnits` **코드 유닛** 이하의 조각으로 자른다. 서로게이트 쌍은 가르지 않는다(쌍이
+ * 쪼개지면 깨진 글자가 프롬프트에 들어간다).
+ *
+ * 종전에는 `Array.from` 으로 **글자(코드포인트) 수**를 세어 잘랐다. 그러면 BMP 밖 글자(이모지·확장
+ * 한자)로 된 줄은 조각이 유닛으로 두 배(3,000)가 된다 — 위쪽 줄 단위 묶기는 유닛으로 세는데 여기만
+ * 단위가 달랐다. 청커는 "라벨 조각 하나 = 최대 `MAX_LABELED_SEGMENT` 유닛" 을 전제로 그 조각을 토큰
+ * 상한으로 자르지 않는데, 두 배짜리 조각은 그 전제를 넘어 한가운데가 잘리고 뒤쪽이 라벨을 잃었다.
+ */
+function hardCut(line: string, maxUnits: number): string[] {
+  const out: string[] = [];
+  let start = 0;
+  while (start < line.length) {
+    let end = Math.min(start + maxUnits, line.length);
+    if (end < line.length) {
+      const before = line.charCodeAt(end - 1);
+      const after = line.charCodeAt(end);
+      // 경계가 쌍 한가운데면 한 칸 물린다.
+      if (before >= 0xD800 && before <= 0xDBFF && after >= 0xDC00 && after <= 0xDFFF) end -= 1;
+    }
+    out.push(line.slice(start, end));
+    start = end;
+  }
+  return out;
+}
 
 function splitLongParagraph(para: string): string[] {
   if (para.length <= MAX_LABELED_SEGMENT) return [para];
   const segments: string[] = [];
   let current = '';
   for (const line of para.split('\n')) {
-    // 줄 하나가 이미 상한을 넘으면 그 줄만 하드 절단(코드포인트 경계는 slice 가 보장하지 않으므로
-    // Array.from 으로 문자 단위 분할 — 서로게이트 페어가 쪼개지면 깨진 글자가 프롬프트에 들어간다).
+    // 줄 하나가 이미 상한을 넘으면 그 줄만 하드 절단한다.
     if (line.length > MAX_LABELED_SEGMENT) {
       if (current) { segments.push(current); current = ''; }
-      const chars = Array.from(line);
-      for (let i = 0; i < chars.length; i += MAX_LABELED_SEGMENT) {
-        segments.push(chars.slice(i, i + MAX_LABELED_SEGMENT).join(''));
-      }
+      segments.push(...hardCut(line, MAX_LABELED_SEGMENT));
       continue;
     }
     const next = current ? `${current}\n${line}` : line;
@@ -209,6 +230,54 @@ export function truncateChunkSummariesForIntegration(
   );
   return parts.join(sep) + `\n\n${truncatedLabel}`;
 }
+
+/**
+ * 아래 이분 탐색의 횟수 상한 — 예산 범위(청크 설정 최대 16,000 × 4자 = 64,000자)를 4자 안팎까지 좁힌다.
+ */
+const INTEGRATION_FIT_STEPS = 14;
+
+/**
+ * 청크 요약들을 통합 요약 **한 요청**에 담을 크기로 줄인다 — 청크와 같은 두 상한(글자 수·추정 토큰).
+ * 종전에는 글자 수 상한뿐이라, 인용 표기·숫자·줄바꿈이 많은 청크 요약들이 설정의 두세 배 토큰으로
+ * 들어가 통합 요약이 창에 걸려 끊겼다. 전체·커스텀 두 경로가 이 함수 하나를 쓴다.
+ */
+export function fitChunkSummariesForIntegration(
+  chunkSummaries: string[],
+  maxChunkSize: number,
+  truncatedLabel: string,
+): string {
+  // 위치기반 절단(앞 청크만 남고 후반 누락) 대신 청크별 비례 절단으로 전 구간 대표.
+  const cut = (budget: number): string => truncateChunkSummariesForIntegration(chunkSummaries, budget, truncatedLabel);
+  const fits = (text: string): boolean => fitsChunkTokenLimit(text, maxChunkSize);
+
+  // 1) 글자 수 상한 — 종전의 예산 그대로. 이것만으로 토큰 상한까지 지켜지면 결과도 종전과 같다
+  //    (산문 요약은 늘 그렇다).
+  const charLimit = chunkCharLimit(chunkSummaries.join('\n\n'), maxChunkSize);
+  const byChars = cut(charLimit);
+  if (fits(byChars)) return byChars;
+
+  // 2) 토큰 상한을 넘는다 — 상한 안에 드는 **가장 큰** 글자 수 예산을 찾는다(예산이 클수록 결과도
+  //    무거워지므로 이분 탐색). 토큰 상한을 평균 밀도로 글자 수로 바꿔 한 번에 자르는 방법은 어느
+  //    쪽으로든 빗나갔다: 자르는 쪽은 긴 요약부터 줄이는데, 긴 요약이 성기면 성긴 글자만 빠져
+  //    상한을 넘고(상한 6,000 에 11,564토큰), 빽빽하면 필요 없이 깎는다(2,502토큰 — 절반도 못 쓴다).
+  //    줄인 결과를 직접 재므로 말줄임표와 생략 표식의 몫도 함께 들어간다.
+  let best = cut(0);
+  // 청크가 수백 개면 말줄임표와 생략 표식만으로도 상한을 넘는다 — 더 줄일 것이 없으니 그대로 보낸다.
+  if (!fits(best)) return best;
+  let lo = 0;
+  let hi = charLimit;
+  for (let step = 0; step < INTEGRATION_FIT_STEPS && hi - lo > 1; step++) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = cut(mid);
+    if (fits(candidate)) {
+      lo = mid;
+      best = candidate;
+    } else {
+      hi = mid;
+    }
+  }
+  return best;
+}
 import type { PdfDocument, DefaultSummaryType, ActiveSummaryType, AiProviderType, AppSettings, ProgressInfo, AppError, SummaryTemplate } from '../types';
 
 // TrackFn은 요약 파이프라인 내부에서만 사용되며 'qa' 타입은 호출되지 않음.
@@ -278,7 +347,8 @@ export function stripConversationalText(text: string): string {
   const filtered = lines.filter((line) => {
     const trimmed = line.trim();
     if (!trimmed) return true; // 빈 줄 유지
-    if (citationLine.test(trimmed)) return true; // 인용 포함 = 본문, 보존
+    // 여러 쪽 표기(`[p.47, 48]`)는 풀어서 본다 — 안 풀면 인용으로 안 보여 본문이 근거째 지워진다.
+    if (citationLine.test(expandMultiPageCitations(trimmed))) return true; // 인용 포함 = 본문, 보존
     return !patterns.some((p) => p.test(trimmed));
   });
   return filtered.join('\n').replace(/\n{3,}/g, '\n\n').trim();
@@ -534,15 +604,7 @@ async function summarizeFull(
       return;
     }
     append(`\n\n---\n\n## ${labels.heading}\n\n`);
-    // chunker.ts 와 동일한 추정식을 재사용 — 중복 구현 제거 (유지보수 일관성)
-    const charsPerToken = estimateCharsPerToken(chunkSummaries.join('\n\n'));
-    const maxCombinedChars = Math.floor(settings.maxChunkSize * charsPerToken);
-    // 위치기반 절단(앞 청크만 남고 후반 누락) 대신 청크별 비례 절단으로 전 구간 대표.
-    const safeCombined = truncateChunkSummariesForIntegration(
-      chunkSummaries,
-      maxCombinedChars,
-      labels.truncated,
-    );
+    const safeCombined = fitChunkSummariesForIntegration(chunkSummaries, settings.maxChunkSize, labels.truncated);
     for await (const token of track(
       `${labels.instruction}\n\n${safeCombined}`,
       'full',
@@ -643,9 +705,8 @@ async function summarizeCustomChunked(
     const labels = INTEGRATION_LABELS[lang] || INTEGRATION_LABELS['ko'] || INTEGRATION_LABELS.ko;
     if (!labels) { setProgress(100); return; }
     append(`\n\n---\n\n## ${labels.heading}\n\n`);
-    const charsPerToken = estimateCharsPerToken(chunkSummaries.join('\n\n'));
-    const maxCombinedChars = Math.floor(settings.maxChunkSize * charsPerToken);
-    const safeCombined = truncateChunkSummariesForIntegration(chunkSummaries, maxCombinedChars, labels.truncated);
+    // summarizeFull 의 통합 단계와 같은 예산(글자 수·추정 토큰 두 상한).
+    const safeCombined = fitChunkSummariesForIntegration(chunkSummaries, settings.maxChunkSize, labels.truncated);
     for await (const token of runCustom(safeCombined, template.prompt)) {
       if (checkTimeout()) break;
       append(token);
@@ -1094,9 +1155,12 @@ export function useSummarize() {
           // QA33(H5): main 이 보내는 `inputTruncated`(컨텍스트 상한 초과로 프롬프트 앞부분이
           // 잘림)도 같은 표식을 단다. 종전에는 커스텀 템플릿의 문자 예산 초과만 여기 닿았고,
           // 정작 **모든 요약 유형**에 걸리는 컨텍스트 초과는 소비자가 없어 무음이었다.
-          if (customInputTruncated || runClient.lastInputTruncated) {
-            markers.push(t('summary.inputTruncatedMarker'));
-          }
+          //
+          // 두 경우는 **잃은 쪽이 반대**라 표식도 다르다(재검토 2026-11-30 — 종전에는 한 문구였다).
+          // 커스텀 템플릿의 글자 수 예산 초과는 문서 뒤를 잘라 낸 것이고, 컨텍스트 초과는 엔진이
+          // 앞(시스템 지시문·입력 앞부분)을 버린 것이다.
+          if (customInputTruncated) markers.push(t('summary.inputTruncatedMarker'));
+          if (runClient.lastInputTruncated) markers.push(t('summary.contextOverflowMarker'));
           const committed = markers.length > 0
             ? [finalContent.trimEnd(), '', ...markers].join('\n')
             : finalContent;

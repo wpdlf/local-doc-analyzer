@@ -1,8 +1,16 @@
 import type { Chapter } from '../types';
+import {
+  MAX_CHAR_TOKEN_COST, TOKEN_COST_UNITS, charTokenCostUnits, estimateTokenCostUnits,
+} from '../../shared/ollama-context';
 
 /**
  * CJK(한글·한자·일본어 가나) 비율에 따라 토큰당 문자 수를 동적으로 계산
  * 영어: ~4 chars/token, CJK: ~1.5 chars/token
+ *
+ * ⚠️ 이 값은 **청크의 글자 수를 정하는 어림 비율**이지 토큰 수 추정이 아니다. 한글 비율만 보므로
+ * 숫자·줄바꿈이 많은 문서에서는 실제(1.1~1.6자/토큰)보다 두세 배 크게 나온다. 요약 청크는 그 틈을
+ * `CHUNK_TOKEN_CEILING` 으로 막는다(아래 `chunkText`). 토큰 수가 필요하면 `ollama-context` 의
+ * `estimateTokens` 를 쓸 것.
  *
  * 이전에는 한글만 감지해 일본/중국어 문서에서 청크 크기가 과대평가되어
  * LLM 컨텍스트 상한을 초과하는 위험이 있었다 (M2, 2026-04-15).
@@ -98,8 +106,176 @@ function sanitizeChunkSize(maxChunkSize: number, fallback: number): number {
 }
 
 /**
- * 텍스트를 토큰 기준으로 청크 분할
- * 한글/영어 비율에 따라 청크 크기를 자동 조절
+ * 청크 하나가 담을 수 있는 **추정 토큰**의 상한 = 청크 설정(`maxChunkSize`) × 이 값.
+ *
+ * ## 왜 필요한가 (실측 2026-11-30)
+ *
+ * `chunkText` 의 1차 상한은 글자 수다: `maxChunkSize × estimateCharsPerToken`. 그 비는 한글 비율만
+ * 보고 1.5~4.0자/토큰으로 잡는데, 표·JSON·날짜가 많은 문서는 실제로 **1.1~1.6자/토큰**이다
+ * (숫자·줄바꿈은 글자 하나가 토큰 하나). 그래서 기본 설정(4,000토큰)의 청크가 실문서에서 이렇게 나왔다:
+ *
+ *   API 명세서 A (76쪽)                  청크 13,300자 → 요청 실측  7,970 ~  9,115토큰
+ *   API 명세서 B (101쪽, U+0000 17%)     청크 14,700자 → 요청 실측  9,980 ~ 10,678토큰
+ *   API 명세서 C (42쪽,  U+0000 28%)     청크 14,400 ~ 15,200자 → 요청 실측 11,310 ~ 12,542토큰
+ *
+ * (B·C 는 글꼴에 공백 매핑이 없어 공백 자리에 U+0000 이 추출되는 PDF 다 — 그 글자 하나가 토큰 하나다.)
+ *
+ * 입력이 창을 다 먹어 요약이 문장 중간에 끊겼고(`done_reason: 'length'`), 마지막 문서는 입력만으로
+ * 창(12,288)을 넘겨 앞부분이 조용히 버려졌다.
+ *
+ * ## 왜 글자 수 상한을 토큰 상한으로 바꾸지 않고 덧대는가
+ *
+ * 토큰 상한만 쓰면 산문 문서의 청크 크기가 전부 달라진다(한국어는 줄고 영어는 는다). 청크가 줄면
+ * LLM 호출 수 — 시간과 클라우드 비용 — 가 늘고 요약 구성이 달라진다. 두 상한을 함께 걸면 바뀌는
+ * 범위가 **추정 토큰이 설정의 1.5배를 넘던 청크**로 좁혀진다(괄호 안은 종전 청크의 추정 토큰 ÷ 설정):
+ *
+ *   - 영어 산문(1.0~1.2) · 줄바꿈 없이 단락이 긴 한국어 산문(1.4~1.5): 한 글자도 안 바뀐다.
+ *   - PDF 꼴 한국어 산문(1.5~1.8 — 줄마다 줄바꿈, 짧은 단락, 숫자 섞임): 청크가 최대 15% 작아진다.
+ *     합성 문서로 잰 호출 수 +1~10%, 한 청크에 들어가던 문서의 0~13% 가 두 청크로 넘어간다.
+ *   - 표·코드·숫자 위주(2~3): 위 API 명세서 A·B·C 의 청크 수 6 → 8, 7 → 13, 5 → 10.
+ *
+ * (첫 판은 여기에 "산문 문서의 분할은 한 글자도 바뀌지 않는다" 고 적었다. 한 단락을 되풀이한 문서
+ * 하나로만 확인한 말이었고 재검토가 반례를 냈다 — 한국어 청크의 분포는 1.5 를 걸치고 있다.
+ * `chunker.test.ts` 가 이제 그 대가를 수치로 못 박는다.)
+ *
+ * ## 프로바이더를 가리지 않는다
+ *
+ * 창이 좁은 것은 Ollama 뿐이지만 상한은 네 프로바이더에 똑같이 건다. 설정의 단위가 토큰이므로
+ * "단락을 설정의 1.5배 넘게 묶지 않는다" 가 어디서나 참이어야 하고, 프로바이더마다 분할이 달라지면
+ * 같은 문서의 요약 구성이 프로바이더를 바꿀 때마다 달라진다. 치르는 값: 밀도가 높은 문서는
+ * 클라우드에서도 호출 수가 위 숫자만큼 는다.
+ *
+ * (단락 **하나**가 통째로 든 청크는 이 선을 조금 넘을 수 있다 — 아래 `paragraphTokenLimitUnits`.
+ * 청크 설정이 1,820 미만일 때만 생기는 일이고 기본 설정에서는 두 선이 같다.)
+ *
+ * ## 왜 1.5 인가
+ *
+ * 기본 설정에서 `(6,000 + 시스템 지시문 930) × 1.15 + 출력 예약 4,096 = 12,066 ≤ 12,288` — 어떤
+ * 문서든 기본 워크플로가 최상위 아래 버킷에 앉는다(1.55 부터는 넘는다). 이 관계는
+ * `ollama-context-budget.test.ts` 가 실측 밀도로 지킨다(지시문이 길어지면 그 테스트가 먼저 깨진다).
+ *
+ * 한국어 산문을 종전 그대로 두려면 1.8 이 필요하다(위 분포의 끝). 그러면 기본 설정의 청크 대부분이
+ * 최상위 창(16,384)으로 간다 — 실문서 6종의 청크 수는 1.5 에서 2·7·1·13·10·8, 1.8 에서
+ * 2·6·1·11·9·7 이고, 1.8 에서는 그 청크의 80% 가 16,384 창을 쓴다. 창 한 단계의 KV 캐시는 모델에
+ * 따라 0.08GB(gemma3)에서 0.67GB(llama3.2)까지라, 4GB 급 GPU 에서 CPU 로 넘치면 호출 몇 번 더
+ * 하는 것보다 훨씬 느리다. 호출 수를 조금 내주고 창을 지키는 쪽을 골랐다.
+ */
+export const CHUNK_TOKEN_CEILING = 1.5;
+
+/**
+ * 토큰 상한의 하한. 글자 수 하한(100자)과 같은 방어인데, 100자가 전부 가장 비싼 글자
+ * (제어문자 1.8)여도 이 값을 넘지 않아야 두 하한이 서로를 무력화하지 않는다.
+ */
+const MIN_CHUNK_TOKEN_LIMIT = 200;
+
+/**
+ * 이 청크 설정에서 청크 하나에 허용되는 추정 토큰 — **정수 단위**(`TOKEN_COST_UNITS` 분의 1 토큰).
+ * 정수로 세는 이유는 `ollama-context` 의 `TOKEN_COST_UNITS` 참조: 쌓으며 더한 값과 다시 센 값이
+ * 끝자리까지 같아야 경계에서 판정이 뒤집히지 않는다.
+ */
+function chunkTokenLimitUnits(size: number): number {
+  return Math.floor(Math.max(MIN_CHUNK_TOKEN_LIMIT, size * CHUNK_TOKEN_CEILING) * TOKEN_COST_UNITS);
+}
+
+/**
+ * 라벨 하나가 감당하는 본문의 최대 길이. `labelParagraphsWithPages`(use-summarize)가 긴 단락을 이
+ * 길이로 나눠 **조각마다 `[p.N]` 을 다시 붙인다** — 청커가 어디서 자르든 모든 단락이 출처를 갖게
+ * 하려는 것이다(QA23·QA27).
+ *
+ * 청크 예산(기본 4,000토큰 × 한글 1.5자/토큰 = 6,000자)보다 넉넉히 작아야 모든 청크가 라벨을
+ * 적어도 하나 갖는다. 청커가 이 값을 아는 이유는 바로 아래 `paragraphTokenLimitUnits` 다.
+ */
+export const MAX_LABELED_SEGMENT = 1500;
+
+/** 라벨 자체의 길이 여유 — `[p.12345678901] ` 까지. */
+const LABEL_ALLOWANCE = 16;
+
+/**
+ * **단락 하나**를 토큰 때문에 자르기 시작하는 선(정수 단위).
+ *
+ * 토큰 상한은 단락을 **몇 개 묶을지** 정하는 값이지 단락 속을 자르라는 값이 아니다. 라벨 조각
+ * 하나(1,500자)는 숫자·제어문자뿐이면 추정 2,700토큰까지 가는데, 청크 설정이 작으면(1,000~1,800)
+ * 상한이 그보다 낮다. 그 상한으로 조각 한가운데를 자르면 **뒤쪽은 라벨이 없고**, 프롬프트는
+ * "모든 단락은 [p.N] 으로 시작한다" 고 단언하므로 모델이 쪽 번호를 지어낸다 — 위 라벨 반복이
+ * 닫아 둔 바로 그 실패가 다시 열린다(리뷰 2026-11-30: 100청크 중 40개가 라벨 없이 나왔다).
+ *
+ * 그래서 라벨 조각 하나가 낼 수 있는 최악의 비용까지는 단락을 통째로 한 청크에 둔다. 그 청크는
+ * 상한을 넘지만 한계가 있다: 약 2,730토큰 → `(2,730 + 930) × 1.15 + 4,096 = 8,305` — 12,288 창에
+ * 들어간다. 이보다 큰 단락은 어차피 잘라야 하므로 설정의 상한대로 자른다.
+ */
+function paragraphTokenLimitUnits(size: number): number {
+  const worstLabeledSegment = Math.ceil(
+    (MAX_LABELED_SEGMENT + LABEL_ALLOWANCE) * MAX_CHAR_TOKEN_COST * TOKEN_COST_UNITS,
+  );
+  return Math.max(chunkTokenLimitUnits(size), worstLabeledSegment);
+}
+
+/**
+ * 이 글을 한 요청에 담을 때의 **글자 수 상한** — `maxChunkSize × estimateCharsPerToken`. 청크와 통합
+ * 요약이 함께 쓰는 종전 그대로의 1차 상한이다(토큰 상한은 이 위에 덧댄다).
+ *
+ * QA post-v0.31.15: 하한 100. settings:set 은 maxChunkSize 를 [1000,16000] 로 검증하지만, 손상/수기편집된
+ * settings.json 의 값(loadSettings 는 값 미검증)이 아주 작으면 maxChars=1 → 코드포인트당 1청크로
+ * 폭발한다(대용량 문서에서 수십만 LLM 호출). RAG 경로(chunkTextWithOverlapOffsets)의 하한과 같은 방어.
+ */
+export function chunkCharLimit(text: string, maxChunkSize: number): number {
+  const size = sanitizeChunkSize(maxChunkSize, 4000);
+  return Math.max(100, Math.floor(size * estimateCharsPerToken(text)));
+}
+
+/**
+ * 이 글의 추정 토큰이 청크 설정의 토큰 상한(`maxChunkSize × CHUNK_TOKEN_CEILING`) 안인가.
+ *
+ * 통합 요약 단계가 쓴다: 청크 요약들을 이어 붙인 **한 요청**도 청크와 같은 상한을 지켜야 한다.
+ * 종전에는 그쪽 예산이 글자 수 상한뿐이라 청크와 같은 이유로 넘쳤다(요약문은 인용 표기·숫자·
+ * 줄바꿈이 많아 산문보다 밀도가 높다).
+ */
+export function fitsChunkTokenLimit(text: string, maxChunkSize: number): boolean {
+  return estimateTokenCostUnits(text) <= chunkTokenLimitUnits(sanitizeChunkSize(maxChunkSize, 4000));
+}
+
+/**
+ * 한 덩어리를 글자 수(코드포인트)와 추정 토큰(정수 단위) **두 상한** 안의 조각들로 자른다.
+ * 서로게이트 쌍은 가르지 않는다. 토큰 상한이 물지 않으면 `splitByCodepoint` 와 결과가 같다.
+ */
+function splitByLimits(text: string, maxCodepoints: number, maxUnits: number): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let count = 0;
+  let units = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    let width = 1;
+    let charUnits = charTokenCostUnits(code);
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        width = 2;
+        charUnits += charTokenCostUnits(next);
+      }
+    }
+    if (count > 0 && (count + 1 > maxCodepoints || units + charUnits > maxUnits)) {
+      out.push(text.slice(start, i));
+      start = i;
+      count = 0;
+      units = 0;
+    }
+    count += 1;
+    units += charUnits;
+    i += width;
+  }
+  if (start < text.length) out.push(text.slice(start));
+  return out.length > 0 ? out : [text];
+}
+
+/**
+ * 텍스트를 요약용 청크로 나눈다. 상한은 둘이다:
+ *  1. 글자 수 — `maxChunkSize × estimateCharsPerToken` (한글 비율로 정하는 종전 방식)
+ *  2. 추정 토큰 — `maxChunkSize × CHUNK_TOKEN_CEILING` (표·JSON·숫자처럼 밀도가 높은 문서용)
+ *
+ * 둘 다 **단락을 몇 개 묶을지**를 정한다. 단락 하나가 통째로 상한을 넘을 때만 그 속을 자르는데,
+ * 토큰 쪽은 라벨 조각 하나의 최악 비용까지 봐준다(`paragraphTokenLimitUnits`).
  */
 export function chunkText(
   text: string,
@@ -108,30 +284,38 @@ export function chunkText(
   // 빈/공백 문자열 가드 — 빈 청크로 벡터 스토어가 오염되는 것 방지
   if (!text || !text.trim()) return [];
 
-  const charsPerToken = estimateCharsPerToken(text);
-  // QA post-v0.31.15: floor 를 100 으로 상향(이전 1). settings:set 은 maxChunkSize 를 [1000,16000]
-  // 로 검증하지만, 손상/수기편집된 settings.json 의 값(loadSettings 는 값 미검증)이 0/음수면
-  // maxChars=1 → splitByCodepoint 가 코드포인트당 1청크로 폭발(대용량 문서에서 수십만 LLM 호출).
-  // RAG 경로(chunkTextWithOverlapOffsets)가 이미 쓰는 Math.max(200,…) 하한과 동일 방어.
-  const maxChars = Math.max(100, Math.floor(sanitizeChunkSize(maxChunkSize, 4000) * charsPerToken));
+  const size = sanitizeChunkSize(maxChunkSize, 4000);
+  const maxChars = chunkCharLimit(text, size);
+  const maxUnits = chunkTokenLimitUnits(size);
 
-  if (text.length <= maxChars) {
+  if (text.length <= maxChars && estimateTokenCostUnits(text) <= maxUnits) {
     return [text];
   }
 
   const chunks: string[] = [];
   const paragraphs = text.split(/\n\n+/);
+  const separatorUnits = estimateTokenCostUnits('\n\n');
   let current = '';
+  // `current` 의 추정 토큰(정수 단위). 글자별 비용의 합이라 단락을 붙일 때마다 더하기만 하면 된다.
+  let currentUnits = 0;
 
   for (const para of paragraphs) {
-    if ((current + '\n\n' + para).length > maxChars && current.length > 0) {
+    const paraUnits = estimateTokenCostUnits(para);
+    const overChars = current.length + 2 + para.length > maxChars;
+    const overTokens = currentUnits + separatorUnits + paraUnits > maxUnits;
+    if ((overChars || overTokens) && current.length > 0) {
       // QA9(B-LOW): whitespace-only 문단이 경계에서 단독 current 로 남으면 ''.trim() 이 빈 청크로
       // 푸시됐다(오버랩 경로엔 이미 빈문자 가드 있음). 대칭 맞춰 빈 청크는 건너뛴다.
       const trimmed = current.trim();
       if (trimmed) chunks.push(trimmed);
       current = para;
+      currentUnits = paraUnits;
+    } else if (current) {
+      current = current + '\n\n' + para;
+      currentUnits += separatorUnits + paraUnits;
     } else {
-      current = current ? current + '\n\n' + para : para;
+      current = para;
+      currentUnits = paraUnits;
     }
   }
 
@@ -139,9 +323,14 @@ export function chunkText(
     chunks.push(current.trim());
   }
 
-  // 단일 단락이 maxChars를 초과하는 경우 codepoint 단위로 강제 분할 (surrogate pair 안전)
+  // 여기서 상한을 넘는 청크는 **단락 하나가 통째로 든 것**뿐이다(묶음은 위에서 상한 안으로 쌓았다).
+  // 글자 수를 넘으면 종전대로, 토큰은 라벨 조각 하나의 최악 비용도 넘을 때만 글자 단위로 강제
+  // 분할한다(서로게이트 쌍 안전). 자르기로 했으면 조각은 설정의 상한에 맞춘다.
+  const maxParagraphUnits = paragraphTokenLimitUnits(size);
   return chunks.flatMap((chunk) =>
-    chunk.length > maxChars ? splitByCodepoint(chunk, maxChars) : [chunk],
+    chunk.length > maxChars || estimateTokenCostUnits(chunk) > maxParagraphUnits
+      ? splitByLimits(chunk, maxChars, maxUnits)
+      : [chunk],
   );
 }
 

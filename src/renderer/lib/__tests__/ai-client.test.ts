@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AiClient } from '../ai-client';
 import { DEFAULT_SETTINGS } from '../../types';
+import { numCtxTimeoutScale, resolveNumCtx } from '../../../shared/ollama-context';
 
 // window.electronAPI 모킹
 const mockElectronAPI = {
@@ -250,7 +251,14 @@ describe('AiClient', () => {
       })();
       const assertion = expect(consume).rejects.toThrow();
 
-      await vi.advanceTimersByTimeAsync(120_000);
+      // IPC 상한 = 120초 × 창 배율. 출력 예약(4096)이 들어가 짧은 글도 창이 8192 이므로 배율은 2 다.
+      // 숫자를 직접 적지 않고 같은 식에서 얻는다 — 종전의 `120_000` 고정은 창 정책이 바뀌자 이 테스트를
+      // 타임아웃으로 죽였고, fake timer 가 남아 뒤따르는 테스트 3건까지 함께 쓰러뜨렸다.
+      const ipcTimeoutMs = 120_000 * numCtxTimeoutScale(resolveNumCtx('', 'text'));
+      expect(ipcTimeoutMs).toBe(240_000);
+      await vi.advanceTimersByTimeAsync(ipcTimeoutMs - 1000);
+      expect(mockElectronAPI.ai.abort, '상한 전에 끊겼다').not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
       await assertion;
 
       expect(mockElectronAPI.ai.abort).toHaveBeenCalledWith('test-uuid');

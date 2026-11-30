@@ -534,6 +534,16 @@ async function generateOllama(
     // QA30(A-F5): Ollama 는 num_predict 를 보내지 않아 출력 상한이 없지만, 모델이 자체 컨텍스트
     // 상한에 걸리면 done_reason:'length' 로 끝난다 — 다른 세 프로바이더와 같은 자리에 채운다.
     detectTruncation: (parsed) => parsed.done === true && parsed.done_reason === 'length',
+    // 생성 **도중** 창이 찼을 때 모든 모델이 위처럼 멈추는 것은 아니다 (실측 2026-11-30, Ollama 0.40.4):
+    //   gemma3 · gemma4      → 멈춘다. done_reason 'length', 총 토큰 ≤ 창.
+    //   llama3.2 · exaone3.5 → 멈추지 않고 **앞쪽 문맥을 밀어내며 계속 쓴다.** done_reason 은 'stop' 이고
+    //                          총 토큰이 창을 넘는다(창 1024 에 61 + 4,121 / 창 2048 에 55 + 2,043).
+    // 뒤쪽은 프롬프트 앞부분(인용 규칙·문서 첫머리)을 잃은 채 이어 쓴 결과이므로 입력 절단과 같은
+    // 표식으로 올린다. 요청 시점 판정(inputOverflow)은 이것을 볼 수 없다 — 출력이 얼마나 길지 모른다.
+    // 모델 자체 상한이 우리가 보낸 창보다 작아 Ollama 가 클램프한 경우는 못 잡는다(과소 검출일 뿐
+    // 오검출은 없다 — 창 안에서는 총 토큰이 창을 넘을 수 없다).
+    detectContextOverflow: (parsed) => parsed.done === true
+      && tokenCount(parsed.prompt_eval_count) + tokenCount(parsed.eval_count) > numCtx,
     mapHttpError: (status, detail) => mapOllamaHttpError(status, detail, model),
     inputOverflow,
     idleTimeoutScale: numCtxTimeoutScale(numCtx),
@@ -720,11 +730,19 @@ async function generateGemini(
 
 // ─── 스트리밍 응답 타입 (JSON.parse 결과 — provider별 속성을 단일 인터페이스로 통합) ───
 
+/** 응답에 실려 온 토큰 수 — 숫자가 아니면(없음·문자열·null) 0 으로 본다. */
+function tokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
 interface StreamChunk {
   // Ollama
   response?: string;
   done?: boolean;
   done_reason?: string;
+  /** 마지막 줄에만 온다: 평가한 프롬프트 토큰 수 · 생성한 토큰 수. JSON 이라 타입은 보장되지 않는다. */
+  prompt_eval_count?: unknown;
+  eval_count?: unknown;
   // Claude
   type?: string;
   delta?: { text?: string; stop_reason?: string };
@@ -796,6 +814,13 @@ interface StreamConfig {
    * Ollama 는 이 경우에도 `done_reason: 'stop'` 으로 끝내기 때문이다.
    */
   inputOverflow?: boolean;
+  /**
+   * 생성 **도중** 컨텍스트 창이 넘쳐 앞쪽 문맥이 밀려났는가 — 응답에서 읽는다.
+   * `inputOverflow` 와 같은 표식(`inputTruncated`)으로 나가지만 판정 시점이 다르다: 입력은 창에
+   * 들어갔고, 출력이 남은 자리보다 길었다. 출력 절단(`detectTruncation`)과도 다르다 — 요약은 문장
+   * 중간에서 끊기지 않고 멀쩡히 끝나는데, 뒷부분이 문서 앞머리를 보지 못한 채 쓰였다.
+   */
+  detectContextOverflow?: (parsed: StreamChunk) => boolean;
   /**
    * QA32(A-2): 무진전 감시견의 시간 상한에 곱할 배율. 첫 토큰까지의 대기는 프롬프트 평가
    * 시간이고 그것은 `num_ctx` 에 비례하는데, 감시견은 토큰 수신만 진전으로 본다. 상한을
@@ -972,6 +997,8 @@ function streamRequest(
         let blockReason: string | null = null;
         // QA30(A-F5): 출력 상한 도달 표식 (거부 사유 아님 — ai:done 페이로드로 전달).
         let truncated = false;
+        // 생성 도중 컨텍스트 창이 넘쳐 앞쪽 문맥이 밀려났다는 표식(위와 같은 성격).
+        let contextOverflowed = false;
 
         const createIdleTimeout = () => setTimeout(() => {
           if (!streamAborted) {
@@ -1019,6 +1046,7 @@ function streamRequest(
             if (reason) blockReason = reason;
           }
           if (config.detectTruncation?.(parsed)) truncated = true;
+          if (config.detectContextOverflow?.(parsed)) contextOverflowed = true;
         };
 
         res.on('data', (chunk: Buffer) => {
@@ -1126,12 +1154,14 @@ function streamRequest(
           safeDeleteRequest();
           // QA30(A-F5): 정상 완료는 그대로 두고, 잘린 경우에만 메타를 덧붙인다(인자 개수가
           // 늘지 않으므로 기존 렌더러/preload 계약은 그대로 동작한다 — 표식만 추가).
-          // QA32(A-5): 입력 절단도 같은 자리에서 표면화한다 — 응답만 봐서는 알 수 없고
-          // 요청 시점 판정이라 config 로 받는다.
-          if (truncated || config.inputOverflow) {
+          // QA32(A-5): 입력 절단도 같은 자리에서 표면화한다. 두 갈래다 — 요청 시점에 이미 창을
+          // 넘은 프롬프트(config.inputOverflow)와, 생성 도중 창이 넘쳐 앞쪽이 밀려난 경우
+          // (contextOverflowed — 응답의 토큰 수로만 알 수 있다).
+          const inputTruncated = config.inputOverflow === true || contextOverflowed;
+          if (truncated || inputTruncated) {
             const meta: StreamDoneMeta = {
               ...(truncated ? { truncated: true } as const : {}),
-              ...(config.inputOverflow ? { inputTruncated: true } as const : {}),
+              ...(inputTruncated ? { inputTruncated: true } as const : {}),
             };
             safeSend('ai:done', requestId, meta);
           } else {
@@ -1339,6 +1369,8 @@ async function callVision(
       // (resolveVisionModel 은 settings.model 이 vision 모델이면 그대로 재사용한다)는 같은 모델에
       // 두 값을 번갈아 보내게 된다 — sticky-max 가 없애려던 2.8초 재로드가 매 전환마다 되살아난다.
       // QA33(M): 출력 예약은 실제 `num_predict` 와 같은 값으로 — 아래 body 의 num_predict 와 한 쌍.
+      // 이미지 몫은 추정식을 거쳐 더한다: 라틴 문자 4자 = 1토큰(`ollama-context` 의 글자 비용 0.25)
+      // 이므로 'x' 를 예산 × 4자 붙이면 정확히 그 토큰 수가 된다. 그 비용을 바꾸면 여기도 함께 볼 것.
       const visionNumCtx = stickyNumCtx(
         model || 'llava',
         resolveNumCtx('', config.prompt + 'x'.repeat(VISION_IMAGE_TOKEN_BUDGET * 4), config.maxTokens),

@@ -20,9 +20,13 @@ import { stripJsComments } from './helpers/source-scan';
 vi.mock('electron', () => ({ BrowserWindow: class { static getAllWindows(): unknown[] { return []; } } }));
 
 import {
-  CONTEXT_BUCKETS, resolveNumCtx, numCtxTimeoutScale, MAX_NUM_CTX_TIMEOUT_SCALE,
+  CONTEXT_BUCKETS, resolveNumCtx, exceedsMaxContext, numCtxTimeoutScale, MAX_NUM_CTX_TIMEOUT_SCALE,
   __resetStickyNumCtxForTest,
 } from '../ollama-context';
+import {
+  TOKEN_SAMPLES, makeApiDoc, makeLabeledDoc, rep,
+  KO_PARAGRAPH as KO_SAMPLE_PARAGRAPH, EN_PARAGRAPH as EN_SAMPLE_PARAGRAPH,
+} from './token-samples';
 import { STREAM_IDLE_TIMEOUT_MS, RENDERER_IDLE_BACKUP_FACTOR } from '../constants';
 import { buildPrompt, splitPrompt } from '../../main/ai-service';
 import { chunkText } from '../../renderer/lib/chunker';
@@ -95,6 +99,56 @@ describe('기본 워크플로의 컨텍스트 예산 (실제 프롬프트·청�
     // 여기서는 렌더러 쪽(요약 경로가 실제로 읽는 값)을 기준으로 본다.
     const { DEFAULT_SETTINGS } = await import('../../renderer/types');
     expect(DEFAULT_SETTINGS.maxChunkSize).toBe(DEFAULT_MAX_CHUNK_SIZE);
+  });
+});
+
+/**
+ * 위 테스트들은 "추정으로 고른 창이 최상위가 아닌가" 만 본다 — **추정이 틀리면 같이 틀린다.**
+ * 실제로 그랬다: 표·JSON 이 많은 문서에서 추정이 실측의 절반이었는데도 위는 전부 초록이었다.
+ * 여기서는 추정이 아니라 **실측 밀도**로 입력을 세고, 관측된 출력 길이까지 더해 창에 들어가는지 본다.
+ *
+ * 실측(2026-11-30, Ollama 0.40.4 · gemma4:e2b / llama3.2 / exaone3.5 중 **최댓값**):
+ *   표본 4,000자(또는 3,000·2,000자)의 토큰 수 → 글자당 토큰
+ *   시스템 지시문(full) 한국어 UI 850 · 영어 UI 678토큰
+ *   요약 한 편의 출력 — gemma4:e2b 27건 중 최대 4,542토큰
+ */
+describe('실측 밀도로 본 기본 워크플로의 예산', () => {
+  const SYSTEM_TOKENS = { ko: 850, en: 678 } as const;
+  /** 채팅 템플릿(역할 표식 등)이 더하는 토큰 — raw 측정에는 안 잡히므로 넉넉히 더한다. */
+  const TEMPLATE_OVERHEAD = 40;
+  const OBSERVED_MAX_OUTPUT = 4542;
+
+  const docs: Array<{ name: string; text: string; tokensPerChar: number }> = [
+    { name: 'API 명세서(표+JSON)', text: makeApiDoc(120_000), tokensPerChar: 1870 / 4000 },
+    { name: '한 칸이 한 줄인 표', text: rep(TOKEN_SAMPLES.ko_lines!, 120_000), tokensPerChar: 2594 / 3000 },
+    { name: '숫자·날짜뿐인 표', text: rep(TOKEN_SAMPLES.digits_grouped!, 60_000), tokensPerChar: 2000 / 2000 },
+    { name: '한국어 산문', text: makeLabeledDoc(KO_SAMPLE_PARAGRAPH, 40), tokensPerChar: 2423 / 4000 },
+    { name: '영어 산문', text: makeLabeledDoc(EN_SAMPLE_PARAGRAPH, 40), tokensPerChar: 747 / 4000 },
+    // 한두 쪽짜리 문서 — 청크가 하나뿐이라 작은 창에 앉는다(종전에 가장 자주 잘리던 자리).
+    { name: '짧은 한국어 문서', text: makeLabeledDoc(KO_SAMPLE_PARAGRAPH, 3), tokensPerChar: 2423 / 4000 },
+  ];
+
+  describe.each(docs)('$name', ({ text, tokensPerChar }) => {
+    it.each(['ko', 'en'] as const)('모든 청크에서 실측 입력 + 관측 최대 출력이 고른 창 안이다 (UI=%s)', (ui) => {
+      const chunks = chunkText(text, DEFAULT_MAX_CHUNK_SIZE);
+      expect(chunks.length).toBeGreaterThan(0);
+      for (const chunk of chunks) {
+        const { system, user } = splitPrompt(buildPrompt(chunk, 'full', ui));
+        const numCtx = resolveNumCtx(system, user);
+        const realInput = SYSTEM_TOKENS[ui] + TEMPLATE_OVERHEAD + Math.ceil(chunk.length * tokensPerChar);
+        expect(realInput + OBSERVED_MAX_OUTPUT,
+          `${chunk.length}자 청크: 입력 ${realInput} + 출력 ${OBSERVED_MAX_OUTPUT} > 창 ${numCtx}`)
+          .toBeLessThanOrEqual(numCtx);
+      }
+    });
+
+    it.each(['ko', 'en'] as const)('어떤 청크도 최상위 버킷을 요구하지 않고, 입력 절단 표식도 붙지 않는다 (UI=%s)', (ui) => {
+      for (const chunk of chunkText(text, DEFAULT_MAX_CHUNK_SIZE)) {
+        const { system, user } = splitPrompt(buildPrompt(chunk, 'full', ui));
+        expect(resolveNumCtx(system, user), `${chunk.length}자 청크`).toBeLessThan(TOP_BUCKET);
+        expect(exceedsMaxContext(system, user)).toBe(false);
+      }
+    });
   });
 });
 

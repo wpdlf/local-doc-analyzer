@@ -10,6 +10,7 @@ vi.stubGlobal('window', {
 vi.stubGlobal('crypto', { randomUUID: () => 'test-uuid' });
 
 import { sanitizePromptInput, extractKeywords, selectRelevantChunks, countKeywordOccurrences, buildLabeledSegment } from '../use-qa';
+import { labelParagraphsWithPages } from '../use-summarize';
 
 // ─── L1-C01: sanitizePromptInput ─────────────────────────────────────────
 describe('sanitizePromptInput (L1-C01)', () => {
@@ -354,6 +355,27 @@ describe('selectRelevantChunks — 예산 초과 문서의 관련성 선택 (QA2
     const result = selectRelevantChunks('zzzznomatchzzzz', buildLongDoc('kubernetes'));
     expect(result).toContain('INTRO');
     expect(result.length).toBeLessThanOrEqual(8000);
+  });
+});
+
+/**
+ * 이 폴백은 청크 크기를 **글자 수 예산**에서 역산해 chunkText 에 넘긴다(약 667"토큰"). 청커에
+ * 토큰 상한이 생기자 그 작은 값의 1.5배가 상한이 되어, 숫자투성이 단락(라벨 포함 ~1,500자)
+ * 하나도 못 담고 한가운데를 잘랐다 — 뒤 조각은 `[p.N]` 이 없어 모델이 쪽 번호를 지어낸다.
+ */
+describe('selectRelevantChunks — 밀도 높은 문서에서도 라벨 없는 조각을 내지 않는다 (2026-11-30 리뷰)', () => {
+  it('숫자 표 문서: 고른 컨텍스트의 모든 단락이 [p.N] 으로 시작한다', () => {
+    const pages = Array.from({ length: 12 }, (_, p) =>
+      Array.from({ length: 60 }, (_, r) =>
+        `2025-10-${String((r % 28) + 1).padStart(2, '0')} Revenue ${12840 + p * 37 + r} ${(90 + r / 10).toFixed(2)}% 1,234,567.89`).join('\n'));
+    const labeled = labelParagraphsWithPages(pages);
+    expect(labeled.length, '예산(8,000자)을 넘어야 선택 경로를 탄다').toBeGreaterThan(8000);
+    const result = selectRelevantChunks('revenue', labeled);
+    const paras = result.split(/\n\n+/);
+    expect(paras.length).toBeGreaterThan(1);
+    for (const para of paras) {
+      expect(/^\[p\.\d+\] /.test(para), `라벨 없는 조각: ${JSON.stringify(para.slice(0, 30))}`).toBe(true);
+    }
   });
 });
 
