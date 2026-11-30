@@ -23,6 +23,16 @@ describe('parseSummaryToTree — 요약 마인드맵 파서', () => {
     expect(t[0]?.children[0]?.page).toBe(12); // heading 라인 자체의 인용
   });
 
+  // 2026-11: 섹션의 첫 인용이 여러 쪽 표기(`[p.2, p.27]`)면 CITATION_REGEX 가 `p.2,` 를 문서명으로
+  // 읽어 배지가 "문서 `p.2,` 의 27쪽"(닫힌 문서)이 됐고, `[p.47, 48]` 은 아예 인용으로 안 보였다.
+  // 이 수정 이전에 저장된 요약은 여전히 그 모양이므로 파서가 직접 풀어 읽어야 한다.
+  it('섹션의 첫 인용이 여러 쪽 표기여도 첫 쪽을 읽는다', () => {
+    const md = '# 개요\n\n핵심 근거[p.2, p.27].\n\n## 방법 [p.47, 48]\n\n세부.';
+    const t = parseSummaryToTree(md);
+    expect(t[0]).toMatchObject({ page: 2, docName: null });
+    expect(t[0]?.children[0]).toMatchObject({ page: 47, docName: null, title: '방법' });
+  });
+
   it('인용 없는 섹션은 page=null', () => {
     const t = parseSummaryToTree('# 결론\n\n인용 없는 마무리.');
     expect(t[0]?.page).toBeNull();

@@ -2,7 +2,7 @@
 // 외부 의존 0. 각 노드는 섹션(해당 heading ~ 다음 heading 직전) 내 첫 [p.N] 인용을 실어
 // 마인드맵 노드 클릭 시 해당 페이지로 점프하는 데 쓴다. citation.ts 의 CITATION_REGEX 를 재사용.
 
-import { CITATION_REGEX } from './citation';
+import { CITATION_REGEX, expandMultiPageCitations } from './citation';
 
 export interface SummaryTreeNode {
   /** 안정적 노드 id (heading 등장 순서 기반). */
@@ -97,7 +97,9 @@ function collectHeadings(lines: string[], respectFences: boolean): { heads: RawH
  */
 export function parseSummaryToTree(markdown: string): SummaryTreeNode[] {
   if (!markdown) return [];
-  const lines = markdown.split('\n');
+  // 여러 쪽 인용(`[p.2, p.27]`)을 먼저 단일 토큰으로 푼다 — 아래는 CITATION_REGEX 를 직접 쓰므로
+  // 안 풀면 `p.2,` 가 문서명으로 읽힌다. 개행을 만들지 않는 치환이라 줄 번호는 그대로다.
+  const lines = expandMultiPageCitations(markdown).split('\n');
 
   // 1) heading 수집. 미닫힌 펜스가 남으면 펜스 무시로 재수집(구조 붕괴 방지).
   const first = collectHeadings(lines, true);

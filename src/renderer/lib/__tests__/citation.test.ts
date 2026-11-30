@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { parseCitations, formatPromptPageLabel, formatUnitLabel, formatUnitCount, clampCitationPage, CITATION_REGEX, normalizeCitationPlacement, stripCitations, sanitizeDocLabelName, qualifyBareCitations, stripTrailingPartialCitation, stripBareCitations, formatUnitName, formatUnitRange } from '../citation';
+import { parseCitations, formatPromptPageLabel, formatUnitLabel, formatUnitCount, clampCitationPage, CITATION_REGEX, normalizeCitationPlacement, stripCitations, sanitizeDocLabelName, qualifyBareCitations, stripTrailingPartialCitation, stripBareCitations, formatUnitName, formatUnitRange, expandMultiPageCitations } from '../citation';
 import { useAppStore } from '../store';
 
 describe('parseCitations', () => {
@@ -518,6 +518,445 @@ describe('소스 위생 (QA25)', () => {
     expect(out.split('\n').some((l) => l.trim() === '[p.1] [p.2]')).toBe(false);
     expect(out).toContain('[p.1]');
     expect(out).toContain('[p.2]');
+  });
+});
+
+/**
+ * 한 대괄호에 여러 쪽을 적은 인용 (2026-10-30 실문서 비교에서 확인, 2026-11 수정).
+ *
+ * 프롬프트는 "단일 페이지 하나를 골라 `[p.N]`" 을 요구하지만 로컬 모델은 지키지 않는다 —
+ * 실측에서 gemma4:e2b 는 문서당 23회, gemma3 는 11회 `[p.2, p.27]` 을 냈고 `[p.47, 48, 57]` ·
+ * `[p.17-23]` 도 나왔다. 종전 파서는
+ *   - `[p.2, p.27]`   → doc 그룹이 "p.2," 를 **문서명**으로 삼켜 교차 문서 인용(닫힌 문서)으로 렌더
+ *   - `[p.47, 48, 57]`· `[p.17-23]` → 매칭 실패로 평문 강등(클릭 불가)
+ * 이었다. 둘 다 근거는 맞게 적혔는데 화면에서만 사라지는 조용한 손실이다.
+ */
+describe('expandMultiPageCitations — 한 대괄호의 여러 쪽을 단일 토큰들로 푼다', () => {
+  it('쉼표로 나열한 `[p.2, p.27]`', () => {
+    expect(expandMultiPageCitations('결론이다[p.2, p.27].')).toBe('결론이다[p.2][p.27].');
+  });
+
+  it('둘째부터 `p.` 를 생략한 `[p.47, 48, 57]`', () => {
+    expect(expandMultiPageCitations('[p.47, 48, 57]')).toBe('[p.47][p.48][p.57]');
+  });
+
+  it('범위는 양 끝 쪽으로 푼다 — 사이 쪽을 전부 버튼으로 만들면 긴 범위에서 버튼이 줄을 덮는다', () => {
+    expect(expandMultiPageCitations('[p.17-23]')).toBe('[p.17][p.23]');
+    expect(expandMultiPageCitations('[p.17~23]')).toBe('[p.17][p.23]');
+    expect(expandMultiPageCitations('[p.17–23]')).toBe('[p.17][p.23]');
+    expect(expandMultiPageCitations('[p.17-p.23]')).toBe('[p.17][p.23]');
+    expect(expandMultiPageCitations('[p.3, p.17-23]')).toBe('[p.3][p.17][p.23]');
+  });
+
+  it('세미콜론·공백 변형', () => {
+    expect(expandMultiPageCitations('[p.2; p.27]')).toBe('[p.2][p.27]');
+    expect(expandMultiPageCitations('[ p. 2 ,p. 27 ]')).toBe('[p.2][p.27]');
+    expect(expandMultiPageCitations('[P.2, P.27]')).toBe('[p.2][p.27]');
+  });
+
+  it('같은 쪽이 겹치면 한 번만 남긴다', () => {
+    expect(expandMultiPageCitations('[p.5, p.5]')).toBe('[p.5]');
+    expect(expandMultiPageCitations('[p.5-5]')).toBe('[p.5]');
+  });
+
+  it('교차 문서 인용은 문서명을 각 토큰에 실어 준다 (떼면 활성 문서 인용으로 둔갑한다)', () => {
+    expect(expandMultiPageCitations('[Beta.pdf p.2, p.27]')).toBe('[Beta.pdf p.2][Beta.pdf p.27]');
+    expect(expandMultiPageCitations('[Beta.pdf p.2, 27]')).toBe('[Beta.pdf p.2][Beta.pdf p.27]');
+    expect(expandMultiPageCitations('[Beta.pdf p.17-23]')).toBe('[Beta.pdf p.17][Beta.pdf p.23]');
+  });
+
+  it('한 대괄호에 문서 둘을 적은 꼴은 풀지 않는다 — 파일명 하나와 구별할 수 없다', () => {
+    // 초판은 `[Alpha.pdf p.3][Beta.pdf p.7]` 로 풀었다. 그런데 `[수학의정석 p.12, 15.pdf p.7]` —
+    // 이름에 쪽 표기와 쉼표가 든 **파일 하나**의 정상 라벨 — 도 똑같은 모양이라 함께 두 동강 났다.
+    // 풀지 않으면 종전 그대로(문서명이 이상한 인용 하나)일 뿐이지만, 틀리게 풀면 그 파일의 인용이
+    // 전부 깨지므로 안 푸는 쪽을 택한다.
+    const s = '[Alpha.pdf p.3, Beta.pdf p.7]';
+    expect(expandMultiPageCitations(s)).toBe(s);
+  });
+
+  it('단일 인용은 한 글자도 건드리지 않는다', () => {
+    for (const s of [
+      '[p.5]', '[p. 5]', '[P.5]', '[Beta.pdf p.5]', '[Section 0 소개.pdf p.49]',
+      '[p.5|인용문, 쉼표가 든 문장]',
+      // 이름이 쪽 표기처럼 생긴 파일(스캔한 교재 "p.1-30.pdf")의 정상 교차 문서 라벨.
+      '[p.1-30.pdf p.5]',
+      // 문서명에 쉼표가 있는 정상 라벨 — 조각으로 쪼개 보면 인용 모양이 아니므로 그대로 둔다.
+      '[Report, final.pdf p.5]',
+    ]) {
+      expect(expandMultiPageCitations(s), s).toBe(s);
+    }
+  });
+
+  it('인용이 아닌 대괄호는 건드리지 않는다', () => {
+    for (const s of [
+      '[1, 2, 3]', '[a, b]', '배열 arr[0, 1]', '[2-4 페이지]', '[참고, 주의]',
+      '[링크 텍스트, p.5 참고](https://example.com)',
+      '[p.2, 그 밖의 설명]', '[x-1, y-2]',
+    ]) {
+      expect(expandMultiPageCitations(s), s).toBe(s);
+    }
+  });
+
+  it('멱등이다 — 저장 직전과 렌더 직전에 두 번 걸려도 결과가 같다', () => {
+    const once = expandMultiPageCitations('A[p.2, p.27] B[Beta.pdf p.3-5] C[p.47, 48, 57]');
+    expect(expandMultiPageCitations(once)).toBe(once);
+  });
+
+  it('푼 결과는 전부 CITATION_REGEX 의 단일 토큰으로 다시 읽힌다 (생산↔소비 왕복)', () => {
+    const out = expandMultiPageCitations('[p.2, p.27] [Beta.pdf p.3, 9] [p.17-23]');
+    const re = new RegExp(CITATION_REGEX.source, CITATION_REGEX.flags);
+    const hits = Array.from(out.matchAll(re)).map((m) => `${m.groups?.doc ?? ''}:${m.groups?.page}`);
+    expect(hits).toEqual([':2', ':27', 'Beta.pdf:3', 'Beta.pdf:9', ':17', ':23']);
+  });
+});
+
+describe('여러 쪽 인용이 인용 프리미티브 전부에서 같은 뜻으로 읽힌다', () => {
+  const cites = (text: string) => parseCitations(text)
+    .filter((s) => s.type === 'citation')
+    .map((s) => ({ page: s.page, docName: s.docName }));
+
+  it('parseCitations: `[p.2, p.27]` 은 문서명 "p.2," 의 27쪽이 아니라 2쪽과 27쪽이다', () => {
+    expect(cites('결론이다[p.2, p.27].')).toEqual([
+      { page: 2, docName: undefined },
+      { page: 27, docName: undefined },
+    ]);
+  });
+
+  it('parseCitations: `[p.47, 48, 57]` 과 `[p.17-23]` 도 클릭 가능한 인용이 된다', () => {
+    expect(cites('A[p.47, 48, 57]').map((c) => c.page)).toEqual([47, 48, 57]);
+    expect(cites('B[p.17-23]').map((c) => c.page)).toEqual([17, 23]);
+  });
+
+  it('parseCitations: 인용 사이의 본문은 그대로 남는다', () => {
+    const segs = parseCitations('앞[p.2, p.27]뒤');
+    expect(segs.filter((s) => s.type === 'text').map((s) => s.content)).toEqual(['앞', '뒤']);
+  });
+
+  it('parseCitations: 교차 문서의 여러 쪽은 같은 문서명을 단다', () => {
+    expect(cites('[Beta.pdf p.2, p.27]')).toEqual([
+      { page: 2, docName: 'Beta.pdf' },
+      { page: 27, docName: 'Beta.pdf' },
+    ]);
+  });
+
+  it('stripCitations: 여러 쪽 인용도 통째로 지운다', () => {
+    expect(stripCitations('본문 [p.47, 48, 57] 끝')).toBe('본문  끝');
+    expect(stripCitations('본문 [p.2, p.27] 끝')).toBe('본문  끝');
+  });
+
+  // QA29 가 닫은 "조용한 오답" 이 여러 쪽 표기로 되살아나지 않는지. 종전에는 `[p.2, p.27]` 이
+  // 문서명 달린 인용으로 보여 strip 을 통과했고, 그 뒤에 풀면 **출처 없는 맨 인용**이 컬렉션
+  // 답변에 남아 활성 문서의 정상 버튼이 된다.
+  it('stripBareCitations: 출처 없는 여러 쪽 인용도 맨 인용으로 보고 지운다', () => {
+    expect(stripBareCitations('근거다[p.2, p.27].')).toBe('근거다.');
+    expect(stripBareCitations('근거다[p.47, 48].')).toBe('근거다.');
+    expect(stripBareCitations('근거다[Beta.pdf p.2, p.27].')).toBe('근거다[Beta.pdf p.2][Beta.pdf p.27].');
+  });
+
+  it('use-qa 의 실제 호출 순서(strip → normalize)로도 맨 인용이 새지 않는다', () => {
+    const out = normalizeCitationPlacement(stripBareCitations('근거다[p.2, p.27]. 다른 근거[Beta.pdf p.7, 9].'));
+    expect(cites(out)).toEqual([
+      { page: 7, docName: 'Beta.pdf' },
+      { page: 9, docName: 'Beta.pdf' },
+    ]);
+  });
+
+  it('qualifyBareCitations: 여러 쪽 인용의 각 쪽에 출처를 붙인다', () => {
+    expect(qualifyBareCitations('결론[p.2, p.27]', 'Beta.pdf')).toBe('결론[Beta.pdf p.2][Beta.pdf p.27]');
+    // 이미 다른 문서를 가리키는 인용은 덮지 않는다(QA27 의 규칙이 여러 쪽에도 그대로).
+    expect(qualifyBareCitations('결론[Alpha.pdf p.2, p.27]', 'Beta.pdf')).toBe('결론[Alpha.pdf p.2][Alpha.pdf p.27]');
+  });
+
+  it('normalizeCitationPlacement: 저장본에는 단일 토큰들로 남는다', () => {
+    expect(normalizeCitationPlacement('문장이다[p.2, p.27]. 다음[p.17-23].')).toBe('문장이다[p.2][p.27]. 다음[p.17][p.23].');
+  });
+
+  it('normalizeCitationPlacement: 괄호로 감싼 여러 쪽 인용도 괄호를 벗긴다', () => {
+    expect(normalizeCitationPlacement('문장 ([p.2, p.27]).')).toBe('문장 [p.2][p.27].');
+  });
+
+  it('normalizeCitationPlacement: 독립 줄의 여러 쪽 인용도 앞 문장에 붙인다', () => {
+    expect(normalizeCitationPlacement('결론이다.\n- [p.2, p.27]')).toBe('결론이다[p.2][p.27].');
+  });
+});
+
+describe('여러 쪽 인용 — ReDoS 회귀 가드', () => {
+  const fast = (fn: () => void) => {
+    const t0 = Date.now();
+    fn();
+    expect(Date.now() - t0).toBeLessThan(2000);
+  };
+
+  it('닫히지 않은 여는 괄호 다수', () => {
+    fast(() => expandMultiPageCitations('[p.1, '.repeat(40000)));
+  });
+
+  it('쉼표·숫자만 끝없이 이어지는 한 줄', () => {
+    fast(() => expandMultiPageCitations('[p.1' + ', 2'.repeat(60000) + ']'));
+    fast(() => expandMultiPageCitations('[p.1' + ', 2'.repeat(60000)));
+  });
+
+  it('문서명 접두 유사 + 다량 공백', () => {
+    fast(() => expandMultiPageCitations('[Annex' + ' '.repeat(100000) + 'p.1, 2]'));
+    fast(() => expandMultiPageCitations(('[' + 'a '.repeat(90) + 'p.1, ').repeat(3000)));
+  });
+});
+
+/**
+ * 독립 리뷰(2026-11-30)가 위 수정에서 찾은 결함들. 전부 "여러 쪽 인용을 푼다" 가 **풀면 안 되는
+ * 것까지 풀거나, 푸는 길에 새 비용을 들인** 자리다.
+ */
+describe('여러 쪽 인용 — 리뷰가 찾은 결함', () => {
+  const within = (ms: number, fn: () => void) => {
+    const t0 = Date.now();
+    fn();
+    expect(Date.now() - t0).toBeLessThan(ms);
+  };
+
+  // 인용만 든 줄이 n 개 이어지면 전부 같은 앞줄에 붙는다. 붙일 때마다 그 줄을 처음부터 다시 훑고(끝
+  // 구두점 찾기) 통째로 다시 만들어 O(n²) 이었다 — 실측 2만 줄(254KB)에 2.5초, 4만 줄이면 10초.
+  // 단일 토큰 꼴은 종전부터 그랬고, 여러 쪽 꼴(`- [p.1, 2]`)은 풀린 뒤 이 길로 들어오게 되면서
+  // 종전(60ms 미만)보다 느려졌다(재검토 2026-11-30). 줄마다 붙일 인용을 모아 한 번만 조립한다.
+  describe('독립 줄 인용 옮기기(normalizeCitationPlacement)의 시간', () => {
+    const LINES = 40000;
+    it.each([
+      ['여러 쪽', '- [p.1, 2]\n'],
+      ['단일 토큰', '- [p.1][p.2]\n'],
+    ])('%s 꼴의 인용 줄이 4만 개 이어져도 곧 끝난다', (_name, line) => {
+      let out = '';
+      within(1500, () => { out = normalizeCitationPlacement('본문이다.\n' + line.repeat(LINES)); });
+      expect(out.length).toBe('본문이다.\n'.length + LINES * '[p.1][p.2]'.length);
+      expect(out.startsWith('본문이다[p.1][p.2][p.1][p.2]')).toBe(true);
+      expect(out.endsWith('[p.1][p.2].\n')).toBe(true);
+    });
+
+    it('위에 붙일 줄이 없을 때도 같다 (첫 줄부터 인용 줄)', () => {
+      let out = '';
+      within(1500, () => { out = normalizeCitationPlacement('- [p.1, 2]\n'.repeat(LINES)); });
+      expect(out).toBe('[p.1][p.2]'.repeat(LINES) + '\n');
+    });
+
+    it('동작은 그대로다 — 붙는 자리(끝 구두점 앞)와 순서', () => {
+      expect(normalizeCitationPlacement('가.\n[p.1]\n- [p.2]\n나\n* [p.3]\n[p.4].\n\n다!  \n[p.5]'))
+        .toBe('가[p.1][p.2].\n나[p.3][p.4]\n\n다[p.5]!  ');
+      expect(normalizeCitationPlacement('[p.1]\n[p.2]\n가.\n[p.3]')).toBe('[p.1][p.2]\n가[p.3].');
+      expect(normalizeCitationPlacement('\n\n[p.1]\n\n[p.2]\n가')).toBe('\n\n[p.1][p.2]\n\n가');
+    });
+  });
+
+  // 괄호 해제 정규식을 "토큰 하나" 에서 "토큰 여럿(+)" 으로 넓히면서 지수 백트래킹이 생겼다:
+  // quote 꼬리 `\s*\|\s*[^\]]*?\s*\]\s*` 는 공백을 나누는 길이 여럿이라, 닫는 괄호가 없으면 토큰
+  // 수에 대해 4배씩 늘었다(14개 4.25초). 모델 출력 한 줄로 UI 가 멎는다.
+  describe('괄호 해제(normalizeCitationPlacement)의 시간', () => {
+    it('닫는 괄호 없이 quote 인용이 줄지어도 즉시 끝난다 (지수 백트래킹)', () => {
+      within(300, () => normalizeCitationPlacement('(' + '[p.1| a ]'.repeat(14)));
+      within(300, () => normalizeCitationPlacement('결론 (' + '[p.1| 인용문] '.repeat(26) + '참조'));
+    });
+
+    it('큰 입력에서도 선형이다 — 수천 개가 이어져도, 꼬리 안에 여는 괄호가 숨어 있어도', () => {
+      within(1500, () => normalizeCitationPlacement('(' + '[p.1| a ]'.repeat(20000)));
+      // quote 꼬리 속의 `(` 가 저마다 새 시작점이 되어 뒤쪽 전부를 다시 훑는 꼴(이차).
+      within(1500, () => normalizeCitationPlacement('(' + '[p.1|([p.2]'.repeat(18000)));
+      within(1500, () => normalizeCitationPlacement(('[p.1|' + '([p.1|'.repeat(29) + ']').repeat(1000)));
+      // 닫히지 않은 파이프 인용이 괄호마다 달린 꼴(꼬리 무제한이면 이차). 크기는 두 구현이 확실히
+      // 갈리도록 잡았다 — 실측: 선형 91ms / 꼬리 상한을 뗀 이차 구현은 3만 개에서 이미 1.7초(12만 개면 ~27초).
+      within(1500, () => normalizeCitationPlacement('([p.1|'.repeat(120000)));
+    });
+
+    it('동작은 그대로다 — 한 개든 여러 개든 괄호만 벗긴다', () => {
+      expect(normalizeCitationPlacement('문장 ([p.5]).')).toBe('문장 [p.5].');
+      expect(normalizeCitationPlacement('문장 ( [p.5|인용문] ).')).toBe('문장 [p.5|인용문].');
+      expect(normalizeCitationPlacement('문장 ([p.2][p.27]).')).toBe('문장 [p.2][p.27].');
+      expect(normalizeCitationPlacement('문장 ([p.2] [p.27] ).')).toBe('문장 [p.2] [p.27].');
+      // 괄호 안에 다른 글이 섞였으면 인용만 든 괄호가 아니다.
+      expect(normalizeCitationPlacement('문장 (참고 [p.5]).')).toBe('문장 (참고 [p.5]).');
+      expect(normalizeCitationPlacement('문장 ([p.5] 참고).')).toBe('문장 ([p.5] 참고).');
+      expect(normalizeCitationPlacement('함수 f([p.5]')).toBe('함수 f([p.5]');
+      // 괄호 밖에 이어 붙은 인용은 묶음에 넣지 않는다.
+      expect(normalizeCitationPlacement('([p.1])[p.2]')).toBe('[p.1][p.2]');
+    });
+  });
+
+  // 조각마다 문서명을 새로 읽으면 `[A p.3, B p.7]` 을 두 문서의 인용으로 풀 수 있지만, 같은 모양이
+  // **쉼표 뒤에 글이 더 있는 파일명 하나**이기도 하다. 그런 파일은 자기 인용이 전부 깨진다.
+  describe('파일명 안의 쪽 표기를 인용으로 읽지 않는다', () => {
+    it.each([
+      '[수학의정석 p.12, 15.pdf p.7]',
+      '[기출 p.3, p.4.pdf p.7]',
+      '[Smith p.12, 2020.pdf p.7]',
+      '[scan p.1; p.2.pdf p.7]',
+      '[p.3, notes.pdf p.5]',
+    ])('%s 는 문서 하나의 인용으로 남는다', (label) => {
+      expect(expandMultiPageCitations(label)).toBe(label);
+      const cites = parseCitations(label).filter((s) => s.type === 'citation');
+      expect(cites).toHaveLength(1);
+      expect(cites[0]!.docName).toBe(label.slice(1, label.lastIndexOf(' p.')));
+    });
+
+    it('앱이 붙인 문서명 라벨은 저장 정규화를 거쳐도 그대로다 (생산 → 저장 → 소비 왕복)', () => {
+      const qualified = qualifyBareCitations('결론[p.7]', '수학의정석 p.12, 15.pdf');
+      expect(qualified).toBe('결론[수학의정석 p.12, 15.pdf p.7]');
+      expect(normalizeCitationPlacement(qualified)).toBe(qualified);
+    });
+
+    it('문서명은 첫 조각만 가질 수 있다 — 뒤 조각의 쪽은 그 문서의 쪽이다', () => {
+      expect(expandMultiPageCitations('[Beta.pdf p.2, p.27]')).toBe('[Beta.pdf p.2][Beta.pdf p.27]');
+      expect(expandMultiPageCitations('[Beta.pdf p.2, 27; 31]')).toBe('[Beta.pdf p.2][Beta.pdf p.27][Beta.pdf p.31]');
+    });
+  });
+
+  describe('쪽 표기가 아닌 것을 문서명·범위로 읽지 않는다', () => {
+    it('`[p.3 - p.5 - p.9]` — 앞의 "p.3 -" 을 문서명으로 삼지 않는다', () => {
+      // 종전: 1회차 `[p.3 - p.5][p.3 - p.9]`, 2회차 `[p.3][p.5][p.3][p.9]` — 멱등이 아니어서
+      // 컬렉션 답변의 맨 인용 제거(stripBareCitations) 뒤에 맨 인용 넷이 되살아났다.
+      const s = '[p.3 - p.5 - p.9]';
+      expect(expandMultiPageCitations(s)).toBe(s);
+      const out = normalizeCitationPlacement(stripBareCitations(`근거${s}.`));
+      expect(parseCitations(out).filter((c) => c.type === 'citation' && !c.docName)).toEqual([]);
+    });
+
+    it('거꾸로 가는 범위는 범위가 아니다 (`3-1` 은 절 번호이기 쉽다)', () => {
+      expect(expandMultiPageCitations('[p.3-1]')).toBe('[p.3-1]');
+      expect(expandMultiPageCitations('m[p.3-1]')).toBe('m[p.3-1]');
+      expect(expandMultiPageCitations('[p.2, p.23-17]')).toBe('[p.2, p.23-17]');
+      // 정방향·같은 쪽은 그대로 푼다.
+      expect(expandMultiPageCitations('[p.17-23]')).toBe('[p.17][p.23]');
+      expect(expandMultiPageCitations('[p.5-5]')).toBe('[p.5]');
+    });
+
+    it('마크다운 링크의 글자는 풀지 않는다 — 풀면 링크가 깨진다', () => {
+      for (const s of [
+        '참고: [매뉴얼 p.3-5](https://example.com/manual)',
+        '[p.2, p.27](http://example.com)',
+        '[부록 p.2, 3](#appendix)',
+        '[부록 p.2, 3](/docs/a.md)',
+      ]) {
+        expect(expandMultiPageCitations(s), s).toBe(s);
+        expect(normalizeCitationPlacement(s), s).toBe(s);
+      }
+      // 뒤따르는 괄호가 주소가 아니면 평소처럼 푼다.
+      expect(expandMultiPageCitations('결론이다[p.2, p.27](단, 예외 있음)')).toBe('결론이다[p.2][p.27](단, 예외 있음)');
+    });
+
+    // 재검토 2026-11-30: 위 판정이 주소의 **머리말 목록**(http·mailto·www·#·/)이라 목록에 없는 주소
+    // (상대 경로·파일명·꺾쇠 주소·빈 주소)와 그림(`![…](…)`)에서는 링크의 글자를 풀었다. 목록 대신
+    // 마크다운 문법 그대로 본다 — 대괄호 바로 뒤의 괄호가 "공백 없는 주소 하나(+ 따옴표 제목)" 면 링크다.
+    it('주소가 어떤 꼴이든 링크의 글자는 풀지 않는다 (상대 경로·파일명·그림·제목 달린 링크)', () => {
+      for (const s of [
+        '[p.3-5](file.pdf)',
+        '[부록 p.2, 3](docs/a.md)',
+        '![p.3-5](img.png)',
+        '[p.3-5](<부록 a.pdf>)',
+        '[p.2, 3](a.md "부록 제목")',
+        "[p.2, 3](a.md '부록 제목')",
+        '[p.3-5]()',
+      ]) {
+        expect(expandMultiPageCitations(s), s).toBe(s);
+        expect(normalizeCitationPlacement(s), s).toBe(s);
+      }
+      // 괄호 안이 글이면(공백이 있고 제목 꼴이 아니다) 링크가 아니다 — 평소처럼 푼다.
+      expect(expandMultiPageCitations('[p.2, p.27](그림 2 참조)')).toBe('[p.2][p.27](그림 2 참조)');
+      // 대괄호와 괄호 사이가 떨어져 있어도 링크가 아니다.
+      expect(expandMultiPageCitations('[p.2, p.27] (file.pdf)')).toBe('[p.2][p.27] (file.pdf)');
+    });
+
+    // 재검토 2026-11-30: `[p.2 and p.5-7]` 을 `[p.2 and p.5][p.2 and p.7]` 로 풀었다 — 앞의 "p.2 and" 를
+    // 문서명으로 본 것이다. 2쪽은 문서명 속으로 사라지고 화면에는 닫힌 문서의 인용 둘이 뜬다. 이 수정이
+    // 없애려던 바로 그 증상(`[p.2, p.27]` → 문서 "p.2," 의 27쪽)의 다른 모양이다.
+    it('문서명 자리에 쪽 표기가 들어 있으면 문서명이 아니다', () => {
+      for (const s of ['[p.2 and p.5-7]', '[p.2 및 p.5, 7]', '[표 p.2 참고 p.5-7]', '[P.2 또는 p.5; p.9]']) {
+        expect(expandMultiPageCitations(s), s).toBe(s);
+      }
+      // 낱말 속의 `p.` 는 쪽 표기가 아니다 — 이런 이름의 문서는 그대로 푼다.
+      expect(expandMultiPageCitations('[Chap.2 notes p.3, 5]')).toBe('[Chap.2 notes p.3][Chap.2 notes p.5]');
+      expect(expandMultiPageCitations('[Chap.2 p.3, 5]')).toBe('[Chap.2 p.3][Chap.2 p.5]');
+    });
+
+    it('문서명 자리가 범위 구분자로 끝나면 문서명이 아니다 (범위 표기의 일부다)', () => {
+      for (const s of ['[3 - p.5, 7]', '[보고서 - p.3, 5]', '[12 ~ p.15, 20]', '[A \u2013 p.3-5]']) {
+        expect(expandMultiPageCitations(s), s).toBe(s);
+      }
+    });
+
+    /** mulberry32 — 32비트 안에서만 돈다(종전 LCG 는 곱이 2^53 을 넘어 하위 비트가 뭉개졌다). */
+    const makeRand = (seed0: number) => {
+      let seed = seed0;
+      return (): number => {
+        seed = (seed + 0x6D2B79F5) | 0;
+        let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+        return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    // 종전 퍼즈는 조각을 아무렇게나 이어 붙여 2,000개 중 12개만 실제로 풀렸다(재검토 2026-11-30) —
+    // "두 번째는 아무것도 안 바꾼다" 가 거의 전부 "첫 번째도 안 바꿨다" 로 통과하고 있었다. 인용의
+    // 문법대로 만들고(문서명 · 쪽 · 범위 · 나열) 일부만 흠집을 내, 풀리는 것이 다수가 되게 한다.
+    it('멱등이다 — 문법대로 만든 3,000가지 대괄호에서 풀린 결과는 다시 풀리지 않고, 전부 단일 인용으로 읽힌다', () => {
+      const rand = makeRand(20261130);
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;
+      const docs = ['', '', '', 'Beta.pdf ', '2024 사업계획서.pdf ', 'Chap.2 notes ', 'p.3 - ', 'p.2 and ', 'see ', '보고서 p.1, 최종.pdf '];
+      const ranges = ['-', ' - ', '\u2013', '~', ' ~ '];
+      const seps = [', ', ',', '; ', ' ,  '];
+      const noise = ['', '', '', '', '', '', '', '', '', '', '', '', ' a', '.pdf', ' p.', '-', ' 3'];
+      const piece = (withP: boolean): string => {
+        const head = withP ? pick(['p.', 'p. ', 'P.']) : '';
+        const start = 1 + Math.floor(rand() * 300);
+        if (rand() >= 0.3) return `${head}${start}`;
+        // 범위는 대개 정방향이고, 가끔 거꾸로다(거꾸로 가는 범위는 풀지 않는다).
+        const end = rand() < 0.85 ? start + Math.floor(rand() * 40) : Math.max(1, start - 1 - Math.floor(rand() * 40));
+        return `${head}${start}${pick(ranges)}${rand() < 0.3 ? 'p.' : ''}${end}`;
+      };
+      let expanded = 0;
+      for (let i = 0; i < 3000; i++) {
+        const doc = pick(docs);
+        let inner = doc + piece(true);
+        for (let k = Math.floor(rand() * 4); k > 0; k--) {
+          // 문서명을 되풀이한 조각은 `p.` 를 꼭 단다(그 모양만 받는다).
+          const repeatDoc = rand() < 0.15;
+          inner += pick(seps) + (repeatDoc ? doc : '') + piece(repeatDoc || rand() < 0.5) + pick(noise);
+        }
+        const s = `x[${inner}]y`;
+        const once = expandMultiPageCitations(s);
+        expect(expandMultiPageCitations(once), s).toBe(once);
+        if (once === s) continue;
+        expanded += 1;
+        // 풀린 결과는 단일 인용 토큰의 연속이다 — 토큰을 지우면 앞뒤 글자만 남는다.
+        expect(once.replace(new RegExp(CITATION_REGEX.source, CITATION_REGEX.flags), ''), `${s} → ${once}`).toBe('xy');
+        // 문서명 속으로 쪽이 사라지지 않는다.
+        for (const seg of parseCitations(once)) {
+          if (seg.type === 'citation') expect(/(?:^|\s)p\.\s*\d/i.test(seg.docName ?? ''), `${s} → ${once}`).toBe(false);
+        }
+      }
+      // 문서명 열 중 셋은 일부러 풀리지 않는 것이고 쪽 하나짜리·흠집 난 것도 섞여 있어, 셋 중 하나쯤 풀린다.
+      expect(expanded, '풀리는 입력이 충분해야 퍼즈가 공허하지 않다(종전 2,000개 중 12개)').toBeGreaterThan(900);
+    });
+  });
+
+  // 컬렉션 답변은 출처를 `[문서명 p.N]` 으로 단다. 그 모양으로 여러 쪽을 적으면 문서명을 되풀이하기
+  // 쉬운데(`[Beta.pdf p.2, Beta.pdf p.27]`), 뒤 조각의 문서명을 받지 않아 풀지 못했다 — 종전 그대로
+  // 문서 "Beta.pdf p.2, Beta.pdf" 의 27쪽으로 읽혀 닫힌 문서의 인용 하나가 됐다(재검토 2026-11-30).
+  // **첫 조각과 같은 문서명**만 받는다. 다른 문서명을 받으면 쉼표가 든 파일명의 라벨이 두 동강 난다.
+  describe('같은 문서명을 되풀이한 여러 쪽 인용', () => {
+    it('조각마다 같은 문서명이 붙어 있으면 그 문서의 쪽들로 푼다', () => {
+      expect(expandMultiPageCitations('[Beta.pdf p.2, Beta.pdf p.27]')).toBe('[Beta.pdf p.2][Beta.pdf p.27]');
+      expect(expandMultiPageCitations('[2024 사업계획서.pdf p.2; 2024 사업계획서.pdf p.27-29, 31]'))
+        .toBe('[2024 사업계획서.pdf p.2][2024 사업계획서.pdf p.27][2024 사업계획서.pdf p.29][2024 사업계획서.pdf p.31]');
+      const cites = parseCitations('근거[Beta.pdf p.2, Beta.pdf p.27].').filter((s) => s.type === 'citation');
+      expect(cites.map((c) => [c.docName, c.page])).toEqual([['Beta.pdf', 2], ['Beta.pdf', 27]]);
+    });
+
+    it('다른 문서명·쪽 표기 없는 되풀이는 풀지 않는다', () => {
+      for (const s of [
+        '[Alpha.pdf p.3, Beta.pdf p.7]',
+        '[Beta.pdf p.2, Beta.pdf 27]',
+        '[Beta.pdf p.2, Beta.pdf]',
+        '[Beta.pdf p.2, Beta.pdfx p.27]',
+        '[기출 p.3, 기출 p.4.pdf p.7]',
+      ]) {
+        expect(expandMultiPageCitations(s), s).toBe(s);
+      }
+    });
   });
 });
 

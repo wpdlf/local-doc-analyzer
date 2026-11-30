@@ -30,6 +30,152 @@ import { t, type TranslationKey } from './i18n';
 export const CITATION_REGEX = /\[(?:(?<doc>[^[\]|\n]{1,120}?)\s+)?p\.\s*(?<page>\d+)(?:\s*\|\s*[^\]\n]{0,200})?\s*\]/gi;
 
 /**
+ * 한 대괄호에 **여러 쪽**을 적은 인용을 단일 토큰의 연속으로 푼다.
+ *
+ *   `[p.2, p.27]`        → `[p.2][p.27]`
+ *   `[p.47, 48, 57]`     → `[p.47][p.48][p.57]`
+ *   `[p.17-23]`          → `[p.17][p.23]`
+ *   `[Beta.pdf p.2, 27]` → `[Beta.pdf p.2][Beta.pdf p.27]`
+ *
+ * ## 왜 필요한가 (실측 2026-10-30, 한국어 실문서 5종)
+ *
+ * 프롬프트는 "단일 페이지 하나를 골라 `[p.N]`" 을 요구하지만 로컬 모델은 지키지 않는다 —
+ * gemma4:e2b 가 문서당 23회, gemma3 가 11회 `[p.2, p.27]` 을 냈다. 위 CITATION_REGEX 는 단일
+ * 쪽만 알기 때문에:
+ *   - `[p.2, p.27]` 은 doc 그룹이 `p.2,` 를 **문서명**으로 삼켜 "문서 `p.2,` 의 27쪽" 이 된다.
+ *     화면에는 닫힌 문서의 인용으로 뜨고 2쪽 인용은 흔적도 없다.
+ *   - `[p.47, 48, 57]` · `[p.17-23]` 은 아예 매칭되지 않아 평문으로 남는다(클릭 불가).
+ *
+ * ## 왜 정규식을 넓히지 않고 앞 단계에서 푸는가
+ *
+ * CITATION_REGEX 는 "토큰 하나 = 쪽 하나" 를 전제로 여러 곳이 쓴다(문서명 승격·맨 인용 제거·
+ * 마인드맵·수식 판정). 정규식이 여러 쪽을 물어 오게 바꾸면 그 전부가 새 모양을 알아야 한다.
+ * 반대로 **읽기 전에 단일 토큰으로 풀어 두면** 뒤쪽은 지금 그대로 옳다. 그래서 이 파일의 인용
+ * 프리미티브는 전부 첫 줄에서 이 함수를 거친다 — 하나라도 빠지면 순서에 따라 새는 자리가
+ * 생긴다(예: `stripBareCitations` 가 `[p.2, p.27]` 을 문서명 달린 인용으로 보고 통과시킨 뒤
+ * 다음 단계가 풀면, 컬렉션 답변에 **출처 없는 맨 인용**이 남아 활성 문서의 버튼이 된다).
+ *
+ * ## 무엇을 건드리지 않는가
+ *
+ * 대괄호 안을 쉼표·세미콜론으로 쪼갠 **모든 조각이 쪽 표기일 때만** 푼다. 그래서
+ * `[1, 2, 3]`·`[Report, final.pdf p.5]`(문서명에 쉼표)·`[p.1-30.pdf p.5]`(쪽 표기처럼 생긴
+ * 파일명)는 그대로다. 쪽이 하나뿐인 토큰과 `|` 가 든 quote 확장도 손대지 않는다.
+ *
+ * 그리고 **인용이 아닐 수 있는 모양은 풀지 않는다**(2026-11-30 리뷰) — 틀리게 풀면 멀쩡하던 것이
+ * 깨지고, 안 풀면 종전 그대로일 뿐이다:
+ *   - 문서명은 **첫 조각의 것 하나**다. 뒤 조각은 그 이름을 되풀이할 수만 있다(`[Beta.pdf p.2,
+ *     Beta.pdf p.27]`). `[A p.3, B.pdf p.7]` 을 두 문서로 풀면, 이름에 쪽 표기와 쉼표가 든 파일
+ *     (`수학의정석 p.12, 15.pdf`)은 앱이 붙인 자기 라벨이 전부 두 동강 난다.
+ *   - 문서명 자리가 쪽 표기나 구분자로 끝나거나(`[p.3 - p.5 - p.9]` 의 "p.3 -") 쪽 표기를 품고 있으면
+ *     (`[p.2 and p.5-7]` 의 "p.2 and") 문서명이 아니다. 풀면 쪽이 문서명 속으로 사라지거나, 한 번 더
+ *     풀리는 모양이 나와 멱등이 깨진다.
+ *   - 거꾸로 가는 범위(`[p.3-1]`)는 범위가 아니라 절 번호이기 쉽다.
+ *   - 바로 뒤에 주소 괄호가 오는 대괄호(`[매뉴얼 p.3-5](https://…)` · `![p.3-5](img.png)`)는 마크다운
+ *     링크·그림의 글자다.
+ *
+ * 알고도 두는 것: 쪽 표기 앞의 **글**은 문서명과 구별할 수 없다(`[see p.3, 5]` → `[see p.3][see p.5]`).
+ * 단일 토큰 `[see p.3]` 을 CITATION_REGEX 가 원래 그렇게 읽으므로 여기서만 달리 볼 근거가 없다.
+ *
+ * 범위는 **양 끝 쪽**만 남긴다. 사이 쪽을 전부 버튼으로 만들면 `[p.17-83]` 한 번에 버튼
+ * 67개가 줄을 덮고, 시작 쪽만 남기면 모델이 적은 끝 쪽이 사라진다.
+ */
+export function expandMultiPageCitations(text: string): string {
+  if (!text.includes('[')) return text;
+  return text.replace(MULTI_CANDIDATE_RE, (raw: string, inner: string, offset: number) => {
+    // 싼 사전 판정 — 대부분의 대괄호(링크·배열·단일 인용)는 여기서 끝난다.
+    if (!MULTI_HINT_RE.test(inner) || !PAGE_HINT_RE.test(inner)) return raw;
+    const after = offset + raw.length;
+    if (text.charCodeAt(after) === 0x28) {
+      LINK_TAIL_RE.lastIndex = after;
+      if (LINK_TAIL_RE.test(text)) return raw;
+    }
+    return expandBracket(inner) ?? raw;
+  });
+}
+
+// 보안(ReDoS): 길이 상한으로 여는 괄호 하나당 스캔을 200자에 묶는다(CITATION_REGEX 와 같은 방침).
+// `|`·개행·중첩 괄호를 빼므로 quote 확장과 여러 줄에 걸친 대괄호는 후보가 되지 않는다.
+const MULTI_CANDIDATE_RE = /\[([^[\]|\n]{1,200})\]/g;
+/** 나열 구분자(쉼표·세미콜론) 또는 범위 구분자(하이픈·대시·물결)가 하나라도 있는가. */
+const MULTI_HINT_RE = /[,;\-\u2013\u2014~\uFF5E\u301C]/;
+const PAGE_HINT_RE = /p\.\s*\d/i;
+/** 첫 조각의 끝에 붙은 쪽 표기 — `p.N` 또는 `p.N-M`. 그 앞은 문서명이다. */
+const PIECE_PAGE_TAIL_RE = /p\.\s*(\d{1,7})(?:\s*[-\u2013\u2014~\uFF5E\u301C]\s*(?:p\.\s*)?(\d{1,7}))?$/i;
+/** 둘째 조각부터 — 쪽뿐이다. `p.` 는 생략할 수 있다(`[p.47, 48]` 의 `48`). 문서명은 올 수 없다. */
+const PIECE_LATER_RE = /^(?:p\.\s*)?(\d{1,7})(?:\s*[-\u2013\u2014~\uFF5E\u301C]\s*(?:p\.\s*)?(\d{1,7}))?$/i;
+/** 문서명 자리가 범위 구분자로 끝난다 = 문서명이 아니라 범위 표기의 일부다(`[3 - p.5, 7]` 의 "3 -"). */
+const NOT_A_DOC_NAME_RE = /[-\u2013\u2014~\uFF5E\u301C]$/;
+/** 문서명 자리에 든 쪽 표기(`p.2 and` 의 `p.2`). 낱말 속의 `p.`(`Chap.2`)는 쪽 표기가 아니다. */
+const PAGE_TOKEN_IN_DOC_RE = /(?:^|\s)p\.\s*\d/i;
+/**
+ * 대괄호 바로 뒤가 마크다운 링크의 **주소 자리**인가 — `(주소)` · `(주소 "제목")` · `(<공백 든 주소>)` · `()`.
+ * 그러면 대괄호는 링크(또는 `![…](…)` 그림)의 글자다.
+ *
+ * 주소는 공백을 품지 못한다. 그래서 괄호 안에 공백이 있는데 따옴표 제목 꼴이 아니면 그냥 글이다
+ * (`[p.2, p.27](단, 예외 있음)`). 첫 판은 주소의 머리말 목록(http·mailto·www·#·/)으로 판정했는데,
+ * 목록에 없는 주소(`file.pdf`·`docs/a.md`)의 링크를 풀어 깨뜨렸다 — 목록 대신 문법을 본다.
+ * 공백 없는 한 낱말짜리 괄호(`(참고)`)도 주소로 보게 되지만, 그쪽은 안 풀려도 종전 그대로일 뿐이다.
+ *
+ * sticky(`y`) — 호출부가 `lastIndex` 를 대괄호 바로 뒤로 맞춘다(그 자리에서만 맞는다).
+ * 보안(ReDoS): 구간마다 길이 상한이 있고, 주소의 두 갈래는 첫 글자로 갈려 되짚을 길이 하나뿐이다.
+ */
+const LINK_TAIL_RE = /\((?:<[^<>\n]{0,200}>|(?:[^\s()<>]|\([^\s()<>]{0,100}\)){0,200})(?:[ \t]+(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'))?[ \t]*\)/y;
+/** CITATION_REGEX 의 doc 그룹 상한과 같다 — 넘으면 풀어도 다시 읽히지 않는다. */
+const MAX_DOC_LABEL_CHARS = 120;
+
+function expandBracket(inner: string): string | null {
+  const pieces = inner.split(/[,;]/);
+  let multi = pieces.length > 1;
+  let doc = '';
+  const tokens: string[] = [];
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i]!.trim();
+    let first: string | undefined;
+    let last: string | undefined;
+    if (i === 0) {
+      const m = PIECE_PAGE_TAIL_RE.exec(piece);
+      if (!m) return null;
+      const head = piece.slice(0, m.index);
+      if (head) {
+        // `exp.5` 처럼 낱말 속에 든 `p.` 는 쪽 표기가 아니다 — 문서명과는 공백으로 떨어져 있어야 한다.
+        if (!/\s$/.test(head)) return null;
+        // 문서명은 뒤 조각이 이어받는다(`[Beta.pdf p.2, 27]` 의 27 도 Beta.pdf 다).
+        doc = head.trim();
+        if (doc.length > MAX_DOC_LABEL_CHARS || NOT_A_DOC_NAME_RE.test(doc)) return null;
+        // `[p.2 and p.5-7]` 의 "p.2 and" 는 문서명이 아니다 — 받으면 2쪽이 문서명 속으로 사라진다.
+        if (PAGE_TOKEN_IN_DOC_RE.test(doc)) return null;
+      }
+      [, first, last] = m;
+    } else {
+      // 첫 조각과 **같은 문서명**을 되풀이한 조각(`[Beta.pdf p.2, Beta.pdf p.27]`)은 그 문서의 쪽이다.
+      // 이름을 떼고 나면 `p.` 가 바로 와야 한다 — 아니면 이름이 더 이어지는 다른 문서일 수 있다.
+      let rest = piece;
+      if (doc && piece.startsWith(doc)) {
+        const tail = piece.slice(doc.length);
+        if (/^\s+p\./i.test(tail)) rest = tail.trimStart();
+      }
+      const m = PIECE_LATER_RE.exec(rest);
+      if (!m) return null;
+      [, first, last] = m;
+    }
+    if (first === undefined) return null;
+    // 숫자로 한 번 읽어 `p.07`·`p.7` 을 같은 쪽으로 본다(중복 제거의 기준).
+    const pages = [Number.parseInt(first, 10)];
+    if (last !== undefined) {
+      const end = Number.parseInt(last, 10);
+      if (end < pages[0]!) return null;
+      pages.push(end);
+      multi = true;
+    }
+    for (const page of pages) {
+      const token = doc ? `[${doc} p.${page}]` : `[p.${page}]`;
+      if (!tokens.includes(token)) tokens.push(token);
+    }
+  }
+  return multi ? tokens.join('') : null;
+}
+
+/**
  * 인용 토큰을 지운 자리 표시용 sentinel 과 "남은 것이 sentinel/구분자뿐인가" 판정 정규식.
  *
  * QA25(C-LOW): 이전에는 이 값을 **날 NUL 바이트로 소스에 직접 박아** 넣었다. 그래서 ripgrep 이
@@ -86,7 +232,7 @@ export function qualifyBareCitations(text: string, fileName: string): string {
   const label = sanitizeDocLabelName(fileName);
   if (!label) return text;
   const re = new RegExp(CITATION_REGEX.source, CITATION_REGEX.flags);
-  return text.replace(re, (raw: string, ...args: unknown[]) => {
+  return expandMultiPageCitations(text).replace(re, (raw: string, ...args: unknown[]) => {
     const groups = args[args.length - 1] as { doc?: string; page?: string } | undefined;
     if (!groups?.page) return raw;
     if (groups.doc !== undefined) return raw; // 이미 출처가 붙어 있으면 그대로(다른 문서의 인용일 수 있다)
@@ -125,7 +271,7 @@ export function stripTrailingPartialCitation(text: string): string {
 export function stripCitations(text: string): string {
   if (text.length === 0) return text;
   const re = new RegExp(CITATION_REGEX.source, CITATION_REGEX.flags);
-  return text.replace(re, '');
+  return expandMultiPageCitations(text).replace(re, '');
 }
 
 /**
@@ -151,8 +297,11 @@ export interface CitationSegment {
  * - 빈 문자열은 빈 배열
  * - 0 이나 음수 페이지는 text 로 취급 (정규식 `\d+` 이 매칭 안 함)
  */
-export function parseCitations(text: string): CitationSegment[] {
-  if (text.length === 0) return [];
+export function parseCitations(source: string): CitationSegment[] {
+  if (source.length === 0) return [];
+  // 여러 쪽 인용을 먼저 푼다 — 스트리밍 중인 본문과, 이 수정 이전에 저장된 요약이 여기로 온다
+  // (저장 시점의 정규화는 `normalizeCitationPlacement` 가 맡지만 그 둘에는 닿지 않는다).
+  const text = expandMultiPageCitations(source);
   const segments: CitationSegment[] = [];
   let lastIdx = 0;
   // matchAll 은 iterable — 매 호출마다 새 iterator 가 필요하므로 정규식을
@@ -186,6 +335,51 @@ export function parseCitations(text: string): CitationSegment[] {
   return segments;
 }
 
+/** 괄호 해제가 보는 인용 토큰 — 문서명 없는 `[p.N]` · `[p.N|quote]`. quote 는 CITATION_REGEX 와 같은 상한. */
+const BARE_TOKEN_RE = /\[p\.\s*\d+\s*(?:\|[^\]\n]{0,200})?\]/gi;
+
+function isBlankBetween(text: string, from: number, to: number): boolean {
+  for (let i = from; i < to; i++) if (!/\s/.test(text[i]!)) return false;
+  return true;
+}
+
+/**
+ * 인용만 든 괄호를 벗긴다: `([p.5])` → `[p.5]`, `( [p.2][p.27] )` → `[p.2][p.27]`.
+ *
+ * 보안(ReDoS): 종전에는 정규식 하나로 했다. 토큰 하나짜리(`\(\s*(토큰)\s*\)`)일 때도 quote 꼬리가
+ * 무제한이라 닫히지 않은 파이프 인용에서 이차였고, 여러 토큰을 받도록 `(토큰\s*)+` 로 넓히자
+ * **지수**가 됐다(quote 꼬리의 공백을 나누는 길이 여럿 — 닫는 괄호가 없으면 토큰 14개에 4.25초,
+ * 하나 늘 때마다 4배). 정규식을 손보는 대신 **토큰을 한 번만 찾고** 그 앞뒤를 직접 본다:
+ * 토큰 탐색은 꼬리 상한(200자) 덕에 선형이고, 묶음 앞뒤의 공백은 묶음마다 한 번씩만 훑는다.
+ */
+function unwrapParenthesizedCitations(text: string): string {
+  if (!text.includes('(')) return text;
+  const re = new RegExp(BARE_TOKEN_RE.source, BARE_TOKEN_RE.flags);
+  let out = '';
+  let copied = 0; // text[0, copied) 는 이미 out 에 옮겼다
+  let m = re.exec(text);
+  while (m) {
+    // 사이에 공백만 두고 이어지는 토큰들을 한 묶음으로 본다.
+    const start = m.index;
+    let end = start + m[0].length;
+    let next = re.exec(text);
+    while (next && isBlankBetween(text, end, next.index)) {
+      end = next.index + next[0].length;
+      next = re.exec(text);
+    }
+    let open = start - 1;
+    while (open >= copied && /\s/.test(text[open]!)) open--;
+    let close = end;
+    while (close < text.length && /\s/.test(text[close]!)) close++;
+    if (open >= copied && text[open] === '(' && text[close] === ')') {
+      out += text.slice(copied, open) + text.slice(start, end);
+      copied = close + 1;
+    }
+    m = next;
+  }
+  return copied === 0 ? text : out + text.slice(copied);
+}
+
 /**
  * LLM 이 자주 어기는 인용 배치 실수를 후처리로 정리.
  * - `([p.N])` / `( [p.N] )` → `[p.N]` (괄호 stripping — 학술 스타일 관성)
@@ -196,9 +390,11 @@ export function parseCitations(text: string): CitationSegment[] {
  */
 export function normalizeCitationPlacement(text: string): string {
   if (!text) return text;
-  // 1) 괄호로 감싸진 인용 해제: `([p.N])` 또는 `([p.N|quote])` → `[p.N...]`
-  //    `\s*` 로 괄호 내부 공백도 포함. 인용 pattern 은 기존 CITATION_REGEX 와 동일.
-  let result = text.replace(/\(\s*(\[p\.\s*\d+(?:\s*\|\s*[^\]]*?)?\s*\])\s*\)/gi, '$1');
+  // 0) 여러 쪽 인용을 단일 토큰들로 푼다 — 저장본이 이 모양으로 남아야 뒤 단계(교차 요약 입력의
+  //    문서명 승격·마인드맵·검증)가 전부 단일 토큰만 보면 된다.
+  // 1) 괄호로 감싸진 인용 해제: `([p.N])` 또는 `([p.N|quote])` → `[p.N...]`. 0) 이 `([p.2, p.27])` 을
+  //    `([p.2][p.27])` 로 풀어 놓으므로 토큰이 연달아 올 수 있다.
+  let result = unwrapParenthesizedCitations(expandMultiPageCitations(text));
 
   // 2) 독립적 목록 항목 또는 공백 라인으로 떨어진 인용을 이전 라인 끝으로 이동
   //    정규식: 줄 시작 (선택적 bullet 기호 + 공백) + 인용 (여러 개 가능) + 공백만 → 끝
@@ -217,40 +413,43 @@ export function normalizeCitationPlacement(text: string): string {
     );
     return hadCitation && SENTINEL_ONLY_RE.test(remainder);
   };
+  // 보안(이차 시간): 종전에는 인용 줄을 만날 때마다 **붙을 줄을 통째로 다시 만들었다** — 끝 구두점을
+  // 찾느라 처음부터 훑고(`[.!?]\s*$` 는 인용 속 마침표마다 시도한다) 잘라 이어 붙였다. 인용 줄이 n 개
+  // 이어지면 전부 같은 줄에 붙으므로 O(n²): 2만 줄에 2.5초, 4만 줄에 10초. 줄마다 붙일 인용을
+  // 모아 두었다가 끝에서 **한 번만** 조립한다. 결과는 같다 — 인용은 늘 끝 구두점 앞(없으면 줄 끝)에
+  // 온 순서대로 쌓이므로, 하나씩 끼우나 한꺼번에 끼우나 같은 자리다.
+  const pending = new Map<number, string[]>();
+  let anchor = -1; // stripped 에서 마지막으로 비어 있지 않은 줄 — 인용 줄이 붙을 자리
   for (const line of lines) {
     if (isStandaloneCitationLine(line)) {
-      // 이 라인의 인용들을 추출 + 이전 비어있지 않은 라인 끝에 부착 (CITATION_REGEX 단일 출처)
+      // 이 라인의 인용들을 추출 (CITATION_REGEX 단일 출처)
       const citations = Array.from(
         line.matchAll(new RegExp(CITATION_REGEX.source, CITATION_REGEX.flags)),
       ).map((m) => m[0]);
-      // 바로 위 비어있지 않은 라인 찾기 (역방향)
-      let attached = false;
-      for (let k = stripped.length - 1; k >= 0; k--) {
-        const prev = stripped[k];
-        if (prev && prev.trim().length > 0) {
-          // 이전 라인 끝의 구두점 앞에 삽입하거나 끝에 추가
-          const trailingPuncMatch = prev.match(/[.!?。！？]\s*$/);
-          if (trailingPuncMatch && trailingPuncMatch.index !== undefined) {
-            stripped[k] = prev.slice(0, trailingPuncMatch.index) + citations.join('') + prev.slice(trailingPuncMatch.index);
-          } else {
-            stripped[k] = prev + citations.join('');
-          }
-          attached = true;
-          break;
-        }
-      }
-      // v0.18.5 B6 fix: 부착 대상 비어있지 않은 라인이 위에 없으면 (첫 줄이 단독 인용이거나
-      // 직전이 모두 공백 라인) 인용을 buffer 형태로 보존해 다음 비어있지 않은 라인에 부착.
-      // 과거: `continue` 로 단순 drop → 사용자에게 출처 메타데이터 데이터 손실.
-      // 새 동작: 인용 토큰만 라인으로 push → 이후 정상 라인이 나오면 그 라인에 prepend 되도록
-      //         standalone 라인 패턴으로 인식되지 않게 일반 텍스트로 보존.
-      //         실패 안전: 단독 라인뿐인 답변(예: 비정상 LLM 응답)은 텍스트로 그대로 유지.
-      if (!attached) {
+      if (anchor >= 0) {
+        const queued = pending.get(anchor);
+        if (queued) queued.push(...citations);
+        else pending.set(anchor, citations);
+      } else {
+        // v0.18.5 B6 fix: 부착 대상 비어있지 않은 라인이 위에 없으면 (첫 줄이 단독 인용이거나
+        // 직전이 모두 공백 라인) 인용을 버리지 않고 토큰만 든 줄로 남긴다.
+        // 과거: `continue` 로 단순 drop → 사용자에게 출처 메타데이터 데이터 손실.
+        // 이 줄이 뒤따르는 인용 줄들의 붙을 자리가 된다(비어 있지 않으므로).
         stripped.push(citations.join(''));
+        anchor = stripped.length - 1;
       }
     } else {
       stripped.push(line);
+      if (line.trim().length > 0) anchor = stripped.length - 1;
     }
+  }
+  for (const [index, citations] of pending) {
+    const prev = stripped[index]!;
+    // 끝 구두점 앞에 끼우거나 끝에 붙인다. 구두점은 줄 끝의 공백을 건너뛴 자리 하나만 보면 된다.
+    let end = prev.length;
+    while (end > 0 && /\s/.test(prev[end - 1]!)) end--;
+    const at = end > 0 && '.!?。！？'.includes(prev[end - 1]!) ? end - 1 : prev.length;
+    stripped[index] = prev.slice(0, at) + citations.join('') + prev.slice(at);
   }
   result = stripped.join('\n');
 
@@ -382,7 +581,8 @@ export function clampCitationPage(page: number, maxPage: number): number | null 
 export function stripBareCitations(text: string): string {
   if (text.length === 0) return text;
   const re = new RegExp(CITATION_REGEX.source, CITATION_REGEX.flags);
-  return text.replace(re, (match, ...rest) => {
+  // 먼저 푼다 — 안 그러면 `[p.2, p.27]` 이 "문서명 `p.2,`" 가 달린 인용으로 보여 살아남는다.
+  return expandMultiPageCitations(text).replace(re, (match, ...rest) => {
     const groups = rest[rest.length - 1] as { doc?: string } | undefined;
     return groups?.doc === undefined ? '' : match;
   });
