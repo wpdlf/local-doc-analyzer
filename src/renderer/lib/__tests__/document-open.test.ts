@@ -271,7 +271,7 @@ describe('openDocumentData — 성공 오케스트레이션', () => {
     class FakeOffscreenCanvas {
       width: number; height: number;
       constructor(w: number, h: number) { this.width = w; this.height = h; }
-      getContext() { return { putImageData() {}, drawImage() {} }; }
+      getContext() { return { fillStyle: '', fillRect() {}, putImageData() {}, drawImage() {} }; }
       async convertToBlob() {
         const n = blobSeq++;
         return { async arrayBuffer() { return new Uint8Array([n & 0xff, (n >> 8) & 0xff, 1, 2, 3, 4, 5, 6]).buffer; } };

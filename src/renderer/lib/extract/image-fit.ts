@@ -16,7 +16,7 @@
 export const MIN_IMAGE_SIZE = 50;
 export const MAX_IMAGE_EDGE = 1024;
 export const MAX_IMAGE_PIXELS = 4_000_000;
-/** pdf-parser.ts imageDataToBase64 의 재인코딩 품질과 같다. */
+/** pdf-parser.ts imageToBase64 의 재인코딩 품질과 같다. */
 export const JPEG_QUALITY = 0.8;
 
 export type FittedMime = 'image/png' | 'image/jpeg';
@@ -192,7 +192,7 @@ export const canvasCodec: ImageCodec = {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, target.width, target.height);
       ctx.drawImage(bitmap, 0, 0, target.width, target.height);
-      // PDF 경로(imageDataToBase64)와 같은 형식·품질로 재인코딩한다.
+      // PDF 경로(imageToBase64)와 같은 형식·품질로 재인코딩한다.
       const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: JPEG_QUALITY });
       return { bytes: new Uint8Array(await blob.arrayBuffer()), mimeType: 'image/jpeg' };
     } catch {

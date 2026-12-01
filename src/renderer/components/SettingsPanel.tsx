@@ -5,7 +5,7 @@ import { useT, translateMainProgress, translateMainError } from '../lib/i18n';
 import type { MainProgressEvent } from '../lib/i18n';
 import type { AppSettings, AiProviderType, SummaryTemplate, SummaryStrategy } from '../types';
 import type { UpdateState } from '../../shared/update-types';
-import { PROVIDER_MODELS, UI_LANGUAGES, DEFAULT_SETTINGS, PROVIDER_LABELS, matchesModel, MAX_CUSTOM_TEMPLATES, MAX_TEMPLATE_NAME_LEN, MAX_TEMPLATE_PROMPT_LEN } from '../types';
+import { PROVIDER_MODELS, UI_LANGUAGES, DEFAULT_SETTINGS, DEFAULT_OLLAMA_MODEL, LEGACY_DEFAULT_OLLAMA_MODEL, PROVIDER_LABELS, matchesModel, MAX_CUSTOM_TEMPLATES, MAX_TEMPLATE_NAME_LEN, MAX_TEMPLATE_PROMPT_LEN } from '../types';
 import { applyTheme } from '../lib/theme';
 
 /** 바이트를 사람이 읽기 쉬운 단위로 (session-persistence 용량 표시) */
@@ -717,7 +717,8 @@ export function SettingsPanel() {
           <p className="text-xs text-gray-500 dark:text-gray-400 mb-2">{t('settings.recommendedModels')}</p>
           <div className="flex flex-wrap gap-1.5 mb-3">
             {[
-              { name: 'gemma3', desc: t('settings.koreanGood') },
+              { name: DEFAULT_OLLAMA_MODEL, desc: t('settings.defaultModelDesc') },
+              { name: LEGACY_DEFAULT_OLLAMA_MODEL, desc: t('settings.koreanGood') },
               { name: 'qwen3.5:4b', desc: t('settings.multilingual') },
               { name: 'exaone3.5', desc: t('settings.koreanSpecial') },
               { name: 'llama3.2', desc: t('settings.generalLight') },

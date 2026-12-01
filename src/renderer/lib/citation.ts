@@ -81,17 +81,69 @@ export const CITATION_REGEX = /\[(?:(?<doc>[^[\]|\n]{1,120}?)\s+)?p\.\s*(?<page>
  */
 export function expandMultiPageCitations(text: string): string {
   if (!text.includes('[')) return text;
-  return text.replace(MULTI_CANDIDATE_RE, (raw: string, inner: string, offset: number) => {
+  // 먼저 잘못 닫힌 인용을 바로잡는다 — 바로잡힌 `[p.19, p.20]` 은 아래에서 이어서 풀린다.
+  const source = repairBrokenCitationClose(text);
+  return source.replace(MULTI_CANDIDATE_RE, (raw: string, inner: string, offset: number) => {
     // 싼 사전 판정 — 대부분의 대괄호(링크·배열·단일 인용)는 여기서 끝난다.
     if (!MULTI_HINT_RE.test(inner) || !PAGE_HINT_RE.test(inner)) return raw;
     const after = offset + raw.length;
-    if (text.charCodeAt(after) === 0x28) {
+    if (source.charCodeAt(after) === 0x28) {
       LINK_TAIL_RE.lastIndex = after;
-      if (LINK_TAIL_RE.test(text)) return raw;
+      if (LINK_TAIL_RE.test(source)) return raw;
     }
     return expandBracket(inner) ?? raw;
   });
 }
+
+/**
+ * 닫는 대괄호 자리에 닫는 소괄호가 온 인용(`…구현한다[p.34).`)을 `[p.34]` 로 바로잡는다.
+ *
+ * ## 왜 필요한가 (실측 2026-11-30, gemma4:e2b · thinking 끔 · 실문서의 통합 요약)
+ *
+ * 같은 입력으로 통합 요약을 15회씩 만들었을 때 thinking 을 끈 쪽은 3회에서 인용 732개 중 28개가 이 꼴이었다
+ * (켠 쪽 15회 814개 중 0). 한 번 미끄러지면 그 뒤 줄들이 같은 꼴을 따라 해 한 요약에 7~14개가 몰린다.
+ * CITATION_REGEX 는 `]` 로 닫힌 것만 알므로 그대로 두면 평문 `[p.34).` 가 화면에 남는다(버튼이 되지 않는다).
+ * 관찰된 28개는 전부 "쪽 표기뿐 + 앞에 안 닫힌 소괄호 없음" 이었다.
+ *
+ * ## 무엇을 건드리지 않는가
+ *
+ * - 대괄호 안이 **쪽 표기뿐**(`p.N` · 나열 · 범위)일 때만 고친다. 문서명이나 글이 섞인 것(`[Beta.pdf p.3)` ·
+ *   `[see p.3)`)은 재 본 적이 없는 모양이라 그대로 둔다.
+ * - 같은 줄의 앞쪽에 **닫히지 않은 여는 소괄호**가 있으면 그대로 둔다(`(자세한 내용은 [p.34)`). 그 닫는 소괄호는
+ *   앞 소괄호의 짝이고 빠진 것이 `]` 일 수 있다 — 어느 쪽인지 알 수 없다.
+ *
+ * 여기서 고치는 이유는 expandMultiPageCitations 와 같다: 인용 프리미티브가 전부 첫 줄에서 그 함수를 거치므로
+ * 뒤쪽은 지금 그대로 옳다.
+ */
+function repairBrokenCitationClose(text: string): string {
+  if (!text.includes(')')) return text;
+  return text.replace(BROKEN_CLOSE_RE, (raw: string, inner: string, offset: number) => {
+    let closers = 0;
+    const floor = Math.max(0, offset - PAREN_LOOKBACK_CHARS);
+    for (let i = offset - 1; i >= floor; i--) {
+      const c = text.charCodeAt(i);
+      if (c === 0x0a) break;
+      if (c === 0x29) closers++;
+      else if (c === 0x28) {
+        if (closers === 0) return raw;
+        closers--;
+      }
+    }
+    return `[${inner}]`;
+  });
+}
+
+// 보안(ReDoS): 반복마다 상한이 있고, 숫자 뒤에는 구분자나 닫는 괄호만 올 수 있어 되짚을 갈래가 없다.
+// 공백은 한 줄 안의 것만(`[ \t]`) — 줄을 넘는 것은 인용이 아니다.
+// 머리의 `(?:p\.)` 묶음은 뜻이 없다 — 수량자 닫는 중괄호 바로 뒤에 `p` 가 오면 source-scan 의 개수 표기 가드
+// (`${n}p` 조립 금지)가 이 줄을 잡는다.
+// 꼬리의 `(?!\])`: `[p.34)]` 처럼 대괄호가 뒤따르면 그대로 둔다 — 고치면 `[p.34]]` 로 대괄호가 하나 남는다(관찰된 적 없는 꼴).
+const BROKEN_CLOSE_RE = /\[([ \t]{0,3}(?:p\.)[ \t]{0,3}\d{1,7}(?:[ \t]{0,3}[,;\-\u2013\u2014~\uFF5E\u301C][ \t]{0,3}(?:p\.[ \t]{0,3})?\d{1,7}){0,30}[ \t]{0,3})\)(?!\])/gi;
+/**
+ * 앞에서 연 소괄호를 찾아 되짚는 거리. 줄 머리까지 매번 되짚으면 깨진 인용이 많은 긴 줄에서 이차가 된다.
+ * 이보다 멀리서 연 소괄호는 못 보지만, 그때는 고칠 뿐이다(인용은 살고 소괄호 짝 하나가 어긋난다).
+ */
+const PAREN_LOOKBACK_CHARS = 300;
 
 // 보안(ReDoS): 길이 상한으로 여는 괄호 하나당 스캔을 200자에 묶는다(CITATION_REGEX 와 같은 방침).
 // `|`·개행·중첩 괄호를 빼므로 quote 확장과 여러 줄에 걸친 대괄호는 후보가 되지 않는다.

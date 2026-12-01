@@ -125,7 +125,7 @@ NSIS 인스톨러가 "알 수 없는 게시자" SmartScreen 경고와 함께 배
 - Zustand 5 (상태 관리)
 - pdfjs-dist 6 (PDF 파싱 + 이미지 추출 + OCR fallback)
 - AI: Ollama (로컬), Claude API, OpenAI API, Google Gemini API
-- Vision: llava/Claude/GPT-4o/Gemini 로 이미지·수식·차트 분석
+- Vision: gemma4(기본 모델)·llava/Claude/GPT-4o/Gemini 로 이미지·수식·차트 분석
 - RAG: 임베딩 기반 시맨틱 검색 (nomic-embed-text / text-embedding-3-small / gemini-embedding-2)
 - 자동 업데이트: electron-updater (GitHub Releases 피드, 확인만 자동·다운로드/설치는 승인 후)
 - 테스트: Vitest (유닛) + Playwright (E2E, 패키징 앱 스모크 포함)

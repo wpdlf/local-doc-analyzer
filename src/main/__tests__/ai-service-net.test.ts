@@ -256,6 +256,39 @@ describe('analyzeImage (callVision → httpPost)', () => {
     expect(body.options.num_ctx).toBe(numCtx);
   });
 
+  // 실측 2026-12-01(Ollama 0.40.4, 합성 시험 이미지): gemma4:e2b 는 `think` 를 안 보내면 생각부터 하는데, 이미지 분석의
+  // 출력 예산(num_predict 300)을 그 생각이 다 써서 응답이 **빈 문자열**로 끝났다(done_reason: length, 12회 중 12회).
+  // think:false 면 같은 이미지에 0.5~1.0초 만에 답한다. gemma4 를 Vision 모델로 인식시키는 것과 한 쌍이다.
+  describe('ollama Vision 요청의 think', () => {
+    const visionBody = async (call: typeof analyzeImage, model: string): Promise<Record<string, unknown>> => {
+      let sent: ReturnType<typeof makeReq> | null = null;
+      M.httpRequest.mockImplementation((_opts: unknown, cb: (r: unknown) => void) => {
+        const req = makeReq();
+        sent = req;
+        queueMicrotask(() => {
+          const res = makeRes({ statusCode: 200 });
+          cb(res);
+          queueMicrotask(() => { res.emit('data', Buffer.from(JSON.stringify({ response: '결과' }))); res.emit('end'); });
+        });
+        return req;
+      });
+      await call('iVBORimg', 'ollama', model, 'http://localhost:11434', undefined);
+      const written = (sent as unknown as ReturnType<typeof makeReq>).write.mock.calls.map((c) => String(c[0])).join('');
+      return JSON.parse(written) as Record<string, unknown>;
+    };
+    const CALLS = [['이미지 분석', analyzeImage], ['OCR', analyzeImageForOcr]] as const;
+
+    it.each(CALLS)('gemma4:e2b %s 요청은 think:false 를 싣는다', async (_label, call) => {
+      expect((await visionBody(call, 'gemma4:e2b')).think).toBe(false);
+    });
+
+    it.each(CALLS)('llava %s 요청에는 think 필드가 없다 — 종전 요청 그대로', async (_label, call) => {
+      const body = await visionBody(call, 'llava');
+      expect('think' in body).toBe(false);
+      expect(Object.keys(body).sort()).toEqual(['images', 'keep_alive', 'model', 'options', 'prompt', 'stream']);
+    });
+  });
+
   it('claude vision — content[0].text 추출', async () => {
     respond(M.httpsRequest, 200, { content: [{ text: '이미지 설명' }] });
     expect(await analyzeImage('img', 'claude', 'm', 'x', 'key')).toBe('이미지 설명');
@@ -604,6 +637,56 @@ describe('generate → streamRequest (스트리밍)', () => {
     // 재발한다(2026-11-30 에 실제로 재발 — 6,000자가 양쪽 다 12288 이 됐다). 주석 대신 단언으로 둔다.
     expect(resolveNumCtx('', parsed.prompt ?? ''), 'system 을 빼도 같은 버킷이다 — 본문 크기를 다시 골라야 한다')
       .not.toBe(resolveNumCtx(parsed.system ?? '', parsed.prompt ?? ''));
+  });
+
+  /**
+   * gemma4 는 Ollama 에서 thinking 이 **기본으로 켜져 있다**(think 를 안 보내면 생각한다 — 실측 0.40.4).
+   * 생각은 `thinking` 필드로 따로 오는데 앱은 그것을 읽지도 보여 주지도 않으므로, 켜 두면 화면에 아무것도
+   * 나오지 않는 구간과 버려지는 토큰만 늘어난다. 근거와 수치는 ai-service 의 `ollamaThinkOption` 주석 참조.
+   */
+  describe('ollama think 옵션', () => {
+    const sentBody = async (model: string, type: 'full' | 'qa' = 'full'): Promise<Record<string, unknown>> => {
+      let sentReq: ReturnType<typeof makeReq> | null = null;
+      M.httpRequest.mockImplementation((_opts: unknown, cb: (r: unknown) => void) => {
+        const req = makeReq();
+        sentReq = req;
+        queueMicrotask(() => {
+          const res = makeRes({ statusCode: 200 });
+          cb(res);
+          queueMicrotask(() => { res.emit('data', Buffer.from('{"response":"x"}\n')); res.emit('end'); });
+        });
+        return req;
+      });
+      await generate(`req-think-${model}-${type}`, { text: '짧은 문서', type, provider: 'ollama', model, ollamaBaseUrl: 'http://localhost:11434' }, undefined, makeWin() as never);
+      const written = (sentReq as unknown as ReturnType<typeof makeReq>).write.mock.calls.map((c) => String(c[0])).join('');
+      return JSON.parse(written) as Record<string, unknown>;
+    };
+
+    it.each([
+      'gemma4:e2b', 'gemma4', 'gemma4:e4b', 'gemma4:latest', 'Gemma4:E2B',
+      // qwen3.5 도 기본으로 생각한다. 켠 채로는 26단계 중 2단계가 빈 응답이었고 3배 가까이 걸렸다
+      // (ollamaThinkOption 주석의 실측).
+      'qwen3.5:4b', 'qwen3.5', 'qwen3.5:latest', 'Qwen3.5:4B',
+    ])('%s 요청은 think:false 를 싣는다', async (model) => {
+      expect((await sentBody(model)).think).toBe(false);
+    });
+
+    it.each(['gemma4:e2b', 'qwen3.5:4b'])('%s 의 Q&A 요청도 같다 — 요약과 한 경로다', async (model) => {
+      expect((await sentBody(model, 'qa')).think).toBe(false);
+    });
+
+    // 재 보지 않은 모델의 요청은 바꾸지 않는다. 필드 자체가 없어야 한다(`think: undefined` 가 아니라).
+    it.each([
+      'gemma3', 'gemma3:latest', 'llama3.2', 'exaone3.5', 'gemma4x:1b', 'gemma40', 'my-gemma4:e2b',
+      // qwen 의 다른 세대 · 이름이 비슷할 뿐인 모델 — 재 본 것은 qwen3.5 뿐이다
+      'qwen3', 'qwen3:8b', 'qwen2.5', 'qwen3.50', 'qwen3.5x:4b', 'qwen3x5:4b', 'my-qwen3.5:4b',
+    ])('%s 요청에는 think 필드가 없다', async (model) => {
+      const body = await sentBody(model);
+      expect('think' in body).toBe(false);
+      // 다른 필드는 그대로
+      expect(body.stream).toBe(true);
+      expect(body.options).toBeDefined();
+    });
   });
 
   it('프롬프트가 커지면 num_ctx 도 올라간다 (상수 고정 검출)', async () => {

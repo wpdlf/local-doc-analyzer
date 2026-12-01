@@ -3,7 +3,8 @@ import { useAppStore } from '../lib/store';
 import { useT, t as translate, translateMainProgress, translateMainError } from '../lib/i18n';
 import type { MainProgressEvent } from '../lib/i18n';
 import type { AppErrorCode } from '../types';
-import { INITIAL_INSTALL_MODELS, OPTIONAL_KOREAN_MODEL, matchesModel } from '../types';
+import { INITIAL_INSTALL_MODELS, OPTIONAL_KOREAN_MODEL, missingInitialModels } from '../types';
+import { keepLegacyDefaultModel } from '../lib/default-model';
 
 type SetupStep = 'welcome' | 'progress' | 'done' | 'error';
 
@@ -153,6 +154,9 @@ export function OllamaSetupWizard() {
 
       const existingModels = await window.electronAPI.ollama.listModels();
       if (cancelledRef.current) return;
+      // R43 F1: 콜론 경계 매칭 — startsWith 는 'gemma3' 가 'gemma3n:e4b' 와 오매칭.
+      // 종전 기본 모델(gemma3)이 깔린 기기는 새 기본 모델을 받지 않는다 — missingInitialModels 참조.
+      const stillMissing = new Set(missingInitialModels(existingModels, installModels));
 
       for (let i = 0; i < installModels.length; i++) {
         if (cancelledRef.current) return;
@@ -162,9 +166,7 @@ export function OllamaSetupWizard() {
         const itemIndex = 2 + i;
         updateItem(itemIndex, 'running');
 
-        // R43 F1: 콜론 경계 매칭 — startsWith 는 'gemma3' 가 'gemma3n:e4b' 와 오매칭
-        const alreadyInstalled = existingModels.some((m) => matchesModel(m, modelName));
-        if (alreadyInstalled) {
+        if (!stillMissing.has(modelName)) {
           updateItem(itemIndex, 'done');
           continue;
         }
@@ -203,6 +205,9 @@ export function OllamaSetupWizard() {
       const finalStatus = await window.electronAPI.ollama.getStatus();
       if (cancelledRef.current) return;
       setOllamaStatus(finalStatus);
+      // 새 기본 모델을 건너뛴 기기(위 stillMissing)는 설정도 쓰던 모델로 맞춘다 — 안 맞추면 설치는
+      // "완료" 인데 첫 요약이 깔리지 않은 모델을 찾아 실패한다.
+      keepLegacyDefaultModel(finalStatus.models);
       setError(null);
       setStep('done');
 

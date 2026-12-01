@@ -2,7 +2,7 @@
 
 // expandToRgba 순수 분류·확장 분기 가드 (post-v0.24.4 QA #2).
 //
-// imageDataToBase64 의 RGBA/RGB/grayscale 분류 + 확장 루프는 순수 typed-array 연산이지만
+// imageToBase64 의 RGBA/RGB/grayscale 분류 + 확장 루프는 순수 typed-array 연산이지만
 // canvas(OffscreenCanvas/putImageData) 경로에 묶여 happy-dom 으로 못 돌렸다. 해당 로직을
 // expandToRgba 로 추출(행위 보존)해 길이 기반 포맷 추정·픽셀 확장·비지원 거부를 직접 검증한다.
 // pdf-parser 모듈 import 가 pdfjs/worker/use-session 를 끌어오므로 handle.test 와 동일하게 목 격리.

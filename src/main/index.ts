@@ -10,6 +10,7 @@ import fsp from 'fs/promises';
 import { existsSync, readFileSync, rmSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { OllamaManager } from './ollama-manager';
+import { isOllamaVisionModel, pickOllamaVisionModel } from './vision-model';
 import { decideCloseAction, selectFlushTargets } from './window-flush-policy';
 import { computeDefaultWindowSize, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT } from './window-size';
 import { createUpdaterService, type UpdaterService } from './updater';
@@ -101,7 +102,7 @@ const collectionsFile = path.join(app.getPath('userData'), 'collections.json');
 // 기본 설정값 (src/renderer/types/index.ts의 DEFAULT_SETTINGS와 동기화 필요)
 const defaultSettings = {
   provider: 'ollama',
-  model: 'gemma3',
+  model: 'gemma4:e2b',
   ollamaBaseUrl: 'http://localhost:11434',
   theme: 'system',
   uiLanguage: 'ko',
@@ -1324,9 +1325,7 @@ export function registerIpcHandlers(): void {
     return checkAvailability(provider, ollamaBaseUrl, apiKey);
   });
 
-  // ─── Vision 공통: Ollama Vision 모델 자동 선택 ───
-
-  const OLLAMA_VISION_MODELS = ['llava', 'llama3.2-vision', 'bakllava', 'moondream'];
+  // ─── Vision 공통: Ollama Vision 모델 자동 선택 (판정은 vision-model.ts) ───
 
   async function resolveVisionModel(errorPrefix: string) {
     // QA30(C-5): loadSettings 의 fs 에러를 그대로 올리면 아래 두 핸들러의 catch 가 그 message 를
@@ -1342,13 +1341,13 @@ export function registerIpcHandlers(): void {
     const provider = (settings.provider as 'ollama' | 'claude' | 'openai' | 'gemini') || 'ollama';
     const ollamaBaseUrl = (settings.ollamaBaseUrl as string) || 'http://localhost:11434';
     let model = (settings.model as string) || '';
-    if (provider === 'ollama' && !OLLAMA_VISION_MODELS.some((v) => model.startsWith(v))) {
-      const installed = await ollamaManager.listModels();
-      const available = installed.filter((m: string) => OLLAMA_VISION_MODELS.some((v) => m.startsWith(v)));
-      if (available.length === 0 || !available[0]) {
-        throw new Error(`${errorPrefix} Vision 모델이 필요합니다. 설정에서 llava 모델을 설치해주세요.`);
+    // 선택한 모델이 이미지를 읽으면(전용 Vision 모델 · gemma4) 그대로 쓴다. 아닐 때만 설치 목록을 조회한다.
+    if (provider === 'ollama' && !isOllamaVisionModel(model)) {
+      const picked = pickOllamaVisionModel(model, await ollamaManager.listModels());
+      if (!picked) {
+        throw new Error(`${errorPrefix} Vision 모델이 필요합니다. 설정에서 모델을 gemma4:e2b 로 바꾸거나 llava 모델을 설치해주세요.`);
       }
-      model = available[0];
+      model = picked;
     }
     const apiKey = provider !== 'ollama' ? apiKeyStore.load(provider) : undefined;
     return { provider, model, ollamaBaseUrl, apiKey };

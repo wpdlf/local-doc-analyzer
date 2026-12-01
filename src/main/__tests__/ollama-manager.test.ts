@@ -212,6 +212,34 @@ describe('pullModel (spawn 생명주기)', () => {
     });
   });
 
+  // 사유를 버리지 않는다 — extractPullError(ollama-pull-progress) 참조. 출력은 조각나서 온다.
+  it('exit code 비-0 이고 Ollama 가 사유를 적었으면 그 사유를 함께 싣는다', async () => {
+    const mgr = new OllamaManager();
+    const p = mgr.pullModel('gemma4:e2b');
+    const proc = M.spawned[0]!;
+    proc.stderr.emit('data', Buffer.from('\x1b[?25l\x1b[1Gpulling manifest ⠴ \x1b[K'));
+    proc.stderr.emit('data', Buffer.from('\x1b[?25h\nError: pull model manifest: 412:\n\nThe model requires'));
+    proc.stderr.emit('data', Buffer.from(' a newer version.\n'));
+    proc.emit('close', 1);
+    expect(await p).toEqual({
+      success: false,
+      error: '모델 다운로드 실패: pull model manifest: 412: The model requires a newer version. (exit code: 1)',
+      errorKey: 'pullFailed',
+      errorParams: { detail: 'pull model manifest: 412: The model requires a newer version. (exit code: 1)' },
+    });
+  });
+
+  it('사유를 찾는 출력 보관은 끝부분만 — 긴 진행 출력이 쌓여도 사유는 남는다', async () => {
+    const mgr = new OllamaManager();
+    const p = mgr.pullModel('gemma4:e2b');
+    const proc = M.spawned[0]!;
+    for (let i = 0; i < 400; i++) proc.stderr.emit('data', Buffer.from(`\rpulling abc123 ${i % 100}% ${'▕'.repeat(40)}`));
+    proc.stderr.emit('data', Buffer.from('\nError: write: no space left on device\n'));
+    proc.emit('close', 1);
+    const r = await p;
+    expect(r.errorParams).toEqual({ detail: 'write: no space left on device (exit code: 1)' });
+  });
+
   it('spawn error → 에러 메시지 + errorKey', async () => {
     const mgr = new OllamaManager();
     const p = mgr.pullModel('gemma3');
@@ -260,6 +288,28 @@ describe('pullModel (spawn 생명주기)', () => {
     // 정리: 첫 pull 종료 → 타이머 clear
     M.spawned[0]!.emit('close', 0);
     await p1;
+  });
+
+  // 기본 모델이 3.3GB(gemma3) → 4.6GB(gemma4:e2b)로 커졌다. 제한은 전체 시간이라(진행 여부와 무관) 30분이면
+  // 받을 수 있는 최저 회선 속도가 14.7 → 20.4Mbps 로 올라가, 그 사이의 회선은 종전에 한 번에 되던 첫 설치가
+  // 시간 초과로 끊긴다. 같은 최저 속도를 지키려면 30분 × 4.6/3.3 ≈ 42분 — 45분으로 둔다.
+  it('전체 시간 제한은 45분이다 — 30분에는 끊지 않는다', async () => {
+    vi.useFakeTimers();
+    try {
+      const mgr = new OllamaManager();
+      let settled: unknown = null;
+      const p = mgr.pullModel('gemma4:e2b').then((r) => { settled = r; return r; });
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1000);
+      expect(settled).toBeNull();
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+      expect(await p).toEqual({
+        success: false,
+        error: '모델 다운로드 타임아웃 (45분). 네트워크를 확인 후 다시 시도해주세요.',
+        errorKey: 'pullTimeout',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

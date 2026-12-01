@@ -47,6 +47,18 @@ describe('SummaryMindMap', () => {
     expect(screen.queryByRole('navigation')).toBeNull();
   });
 
+  // 2026-12: 로컬 소형 모델의 짧은 문서 요약은 헤딩 없이 굵은 소제목으로 구조를 적는다 — 종전에는 늘 위의 빈 상태였다.
+  it('heading 없이 굵은 소제목으로 된 요약도 마인드맵으로 그리고, 쪽 배지로 점프한다', async () => {
+    const user = userEvent.setup();
+    render(<SummaryMindMap markdown={'**주요 내용**\n\n- **속도 제한**:\n    - 분당 120개까지 받는다[p.7].\n- **재시도**: 최대 2회[p.8].'} />);
+    const nav = screen.getByRole('navigation', { name: t('mindmap.title') });
+    expect(nav).toBeTruthy();
+    expect(screen.queryByRole('note')).toBeNull();
+    expect(screen.getAllByRole('listitem').map((li) => li.querySelector('span.inline-block')?.textContent)).toEqual(['주요 내용', '속도 제한', '재시도']);
+    await user.click(screen.getByRole('button', { name: t('citation.aria', { unit: t('unit.spoken.page', { n: '7' }) }) }));
+    expect(useAppStore.getState().citationTarget?.page).toBe(7);
+  });
+
   it('페이지 배지(CitationButton) 클릭 → citationTarget 설정', async () => {
     const user = userEvent.setup();
     render(<SummaryMindMap markdown={MD} />);

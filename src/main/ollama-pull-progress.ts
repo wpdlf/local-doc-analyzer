@@ -5,10 +5,34 @@
 // pull 진행 출력 파싱(ANSI 제거 · \r\n 혼용 분할 · 퍼센트 추출 · 상태→사용자 메시지 매핑)을
 // 순수 함수로 분리하여 __tests__/ollama-pull-progress.test.ts 가 회귀를 가드한다.
 
-/** ANSI 이스케이프 시퀀스(색상, 커서 이동 등) 전체 제거 */
+/**
+ * ANSI 이스케이프 시퀀스(색상, 커서 이동 등) 전체 제거.
+ * `?` 가 붙은 시퀀스(`\x1b[?25l` 커서 숨김 · `\x1b[?2026h` 동기 출력)까지 지운다 — Ollama 0.40 의 진행 프레임은
+ * 이것으로 감싸여 오는데, 남겨 두면 줄 머리가 "pulling" 이 아니게 되어 아래 매처들이 전부 빗나간다.
+ */
 export function stripAnsi(s: string): string {
   // eslint-disable-next-line no-control-regex
-  return s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+}
+
+/** 실패 사유로 내보내는 최대 길이 — 에러 배너 한두 줄에 들어갈 만큼. */
+const PULL_ERROR_MAX_CHARS = 300;
+
+/**
+ * `ollama pull` 이 실패하며 적어 둔 사유. 줄 머리의 마지막 `Error:` 뒤부터 끝까지를 한 줄로 이어 돌려준다. 없으면 null.
+ *
+ * 종전에는 이것을 버리고 "exit code: 1" 만 보여 줬다. 사유가 가장 필요한 경우가 기본 모델(gemma4:e2b)이
+ * 요구하는 Ollama 버전(0.30.9)보다 오래된 Ollama 다 — 그때 Ollama 는 새 버전을 받으라고 적어 준다.
+ * 문구는 Ollama 의 것을 그대로 옮긴다(버전마다 다를 수 있는 문구를 여기서 알아맞히지 않는다).
+ */
+export function extractPullError(raw: string): string | null {
+  const cleaned = stripAnsi(raw).replace(/\r/g, '\n');
+  let start = -1;
+  for (const m of cleaned.matchAll(/^Error:[ \t]*/gm)) start = m.index + m[0].length;
+  if (start < 0) return null;
+  // eslint-disable-next-line no-control-regex
+  const reason = cleaned.slice(start).replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim();
+  return reason ? reason.slice(0, PULL_ERROR_MAX_CHARS) : null;
 }
 
 /**
