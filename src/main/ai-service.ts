@@ -493,6 +493,49 @@ export function mapOllamaHttpError(status: number, detail: string, model: string
   return null;
 }
 
+/**
+ * Ollama 텍스트 생성 요청에 실을 `think` 값. 실을 것이 없으면 undefined — JSON 에서 필드가 빠지므로 그 모델의
+ * 요청은 종전과 한 글자도 다르지 않다.
+ *
+ * gemma4 는 Ollama 에서 thinking 이 **기본으로 켜져 있다** — `think` 를 안 보내면 생각한다(실측 Ollama 0.40.4).
+ * 생각은 응답의 `thinking` 필드로 따로 오는데 앱은 그것을 읽지도 보여 주지도 않는다.
+ *
+ * 끄는 근거 (실측 2026-11-30, 실문서 6종 · 46단계, 앱의 요약 파이프라인 그대로, 켬 대 끔):
+ *   - 전체 시간 723초 → 408초. 출력 토큰 119,406 → 59,776 — 절반이 화면에 나오지 않는 생각이었다.
+ *   - 보이는 첫 글자까지 단계 평균 7.6초 → 2.1초. 렌더러의 무응답 감시(ai-client 의 IPC 타이머 · 요약 감시견)는
+ *     **보이는 토큰**만 진전으로 본다. main 의 idle 타이머는 생각 조각에도 리셋되므로 이 구간을 막아 주지 못한다 —
+ *     생각이 길어지는 느린 기기에서 정상 스트림이 무응답으로 끊길 수 있다. 실측은 데스크톱 CPU 전용 한 대뿐이다
+ *     (생성 45 tok/s — 여유가 있다). 그 1/5 쯤인 기기에서 한계(240초)에 닿는다는 것은 계산이지 실측이 아니다.
+ *   - 생각이 창을 먹어 `done_reason: length` 로 끝난 단계: 켬 1 · 끔 0.
+ *   - 원문에 없는 숫자는 양쪽 다 0. 지어낸 약어 풀이는 켠 쪽에서만 1건 나왔다.
+ *
+ * 끄고 치르는 값:
+ *   - 청크 요약이 `##` 헤딩 대신 굵은 소제목을 쓴다(전체 헤딩 145 → 29개, 통합 요약의 헤딩 수는 비슷하다).
+ *     마인드맵은 헤딩으로 그리므로 통합 요약의 구조만 남는다. 요약도 14% 짧고 옮겨 적는 숫자가 적다(155 → 105종).
+ *   - 통합 요약에서 인용이 `[p.34)` 로 잘못 닫힌다 — citation.ts 의 repairBrokenCitationClose 가 바로잡는다.
+ *
+ * 대상은 재 본 모델뿐이다 — gemma4 계열과 qwen3.5 계열. `think: false` 자체는 thinking 이 없는 모델도 받지만
+ * (gemma3 · llama3.2 · exaone3.5 에서 200 확인), 다른 thinking 모델은 껐을 때의 품질을 재 보지 않았다.
+ *
+ * qwen3.5 를 끄는 근거 (실측 2026-12-01, qwen3.5:4b, 실문서 4종 · 26단계, 같은 파이프라인, 켬 대 끔):
+ *   - 전체 시간 1,972초 → 695초. 출력 토큰 139,336 → 47,024 — 생각이 354,212자였다(gemma4 보다 훨씬 길게 생각한다).
+ *   - 보이는 첫 글자까지 단계 중앙값 63.2초(최대 109.5초) → 2.1초(최대 18.1초). GPU 가 있는 기기에서 잰 값이다 —
+ *     위의 무응답 감시 걱정이 이 모델에서는 느린 기기까지 가지 않아도 가깝다.
+ *   - 생각이 창을 다 먹어 보이는 글자가 한 자도 없이 끝난 단계: 켬 2 · 끔 0. `length` 로 잘린 단계: 켬 4 · 끔 0
+ *     (그중 하나는 통합 요약이다).
+ *   - 원문에 없는 숫자 · 깨진 인용은 양쪽 다 0. 끈 쪽만 더 돌려 본 것 — 문서 2종 더(20단계) · 통합 요약 15회 ·
+ *     답이 정해진 Q&A 7문항 × 2회: 절단 · 빈 응답 · 깨진 인용 0, Q&A 14/14.
+ *   - 끄고 치르는 값: 통합 요약이 길어진다(4종 합 9,899자 → 22,621자, 켠 쪽 한 건은 잘린 길이다). 부분 요약의
+ *     줄을 그대로 옮겨 적는 일이 는다(같은 줄 13 → 48) — 줄여 쓰는 힘은 켠 쪽이 낫다.
+ *
+ * Vision/OCR 요청(callVision)에도 같은 값을 싣는다. 거기는 `num_predict` 가 있어 생각이 출력 예산을 먼저 먹는다 —
+ * 실측(2026-12-01, 합성 시험 이미지): 생각을 켠 채로는 이미지 분석(num_predict 300) 12회가 전부 빈 응답이었고,
+ * OCR(2000)은 답은 나오되 2~3배 걸렸다. gemma4 를 Vision 모델로 인식하는 쪽은 vision-model.ts 다.
+ */
+function ollamaThinkOption(model: string): false | undefined {
+  return /^(?:gemma4|qwen3\.5)(?::|$)/i.test(model) ? false : undefined;
+}
+
 async function generateOllama(
   requestId: string,
   prompt: string,
@@ -513,6 +556,7 @@ async function generateOllama(
     system,
     prompt: user,
     stream: true,
+    think: ollamaThinkOption(model),
     // QA32: `num_ctx` 를 보내지 않으면 Ollama 서버 기본값 4096 이 적용되고, 프롬프트가 그것을
     // 넘으면 **앞부분부터 조용히 버려진다**(done_reason 은 'stop' 이라 아래 detectTruncation 이
     // 못 잡는다 — 그쪽은 출력 절단 전용이다). 실측으로 Q&A 는 2%, 컬렉션 교차 요약은 35% 가
@@ -1380,6 +1424,9 @@ async function callVision(
         prompt: config.prompt,
         images: [imageBase64],
         stream: false,
+        // gemma4 는 생각을 끄지 않으면 이미지 분석이 빈 응답으로 끝난다 — 생각이 num_predict 를 먼저 다 쓴다
+        // (ollamaThinkOption 주석). 다른 모델의 요청에는 필드가 없다.
+        think: ollamaThinkOption(model || 'llava'),
         // 클라우드 3사는 config.maxTokens 로 출력 상한이 걸리는데 ollama 만 options 자체가 없어
         // temperature 도 num_predict 도 안 보내고 있었다(프로바이더 파리티 갭 — QA32 B).
         options: { temperature: 0.3, num_ctx: visionNumCtx, num_predict: config.maxTokens },

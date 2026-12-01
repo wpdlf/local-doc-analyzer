@@ -35,6 +35,8 @@ import { OllamaSetupWizard } from '../OllamaSetupWizard';
 import { t } from '../../lib/i18n';
 import { useAppStore } from '../../lib/store';
 import {
+  DEFAULT_SETTINGS,
+  DEFAULT_OLLAMA_MODEL,
   INITIAL_INSTALL_MODELS,
   OPTIONAL_KOREAN_MODEL,
   KOREAN_RECOMMENDED_MODELS,
@@ -47,8 +49,8 @@ describe('설치 모델 상수 drift 가드', () => {
     expect(INITIAL_INSTALL_MODELS as readonly string[]).not.toContain(OPTIONAL_KOREAN_MODEL);
   });
 
-  it('필수 모델은 범용 요약(gemma3) + RAG 임베딩(nomic-embed-text)', () => {
-    expect(INITIAL_INSTALL_MODELS as readonly string[]).toContain('gemma3');
+  it('필수 모델은 범용 요약(기본 모델 gemma4:e2b) + RAG 임베딩(nomic-embed-text)', () => {
+    expect(INITIAL_INSTALL_MODELS as readonly string[]).toContain('gemma4:e2b');
     expect(INITIAL_INSTALL_MODELS as readonly string[]).toContain('nomic-embed-text');
   });
 
@@ -68,12 +70,12 @@ describe('OllamaSetupWizard 선택 설치', () => {
     // 매 테스트에서 목을 완전 초기화하고 기본값을 다시 세운다(키를 열거하지 않으므로 목이 늘어도 안전).
     for (const m of Object.values(ollamaMock)) m.mockReset();
     ollamaMock.cancelPull.mockResolvedValue({ success: true });
-    ollamaMock.getStatus.mockResolvedValue({ installed: true, running: true, models: ['gemma3'] });
+    ollamaMock.getStatus.mockResolvedValue({ installed: true, running: true, models: [DEFAULT_OLLAMA_MODEL] });
     ollamaMock.install.mockResolvedValue({ success: true });
     ollamaMock.start.mockResolvedValue(undefined);
     // 첫 호출(설치 전 검사)은 빈 목록, 이후(pull 후 최종 검증)는 설치 완료 목록
     ollamaMock.listModels
-      .mockResolvedValue(['gemma3', 'nomic-embed-text', OPTIONAL_KOREAN_MODEL])
+      .mockResolvedValue([DEFAULT_OLLAMA_MODEL, 'nomic-embed-text', OPTIONAL_KOREAN_MODEL])
       .mockResolvedValueOnce([]);
     ollamaMock.pullModel.mockResolvedValue({ success: true });
   });
@@ -82,7 +84,7 @@ describe('OllamaSetupWizard 선택 설치', () => {
     cleanup();
     // 언어 토글/취소 테스트가 store 싱글톤(언어·view)을 바꾸므로 매 테스트 후 복원
     useAppStore.setState((s) => ({
-      settings: { ...s.settings, uiLanguage: 'ko' as const },
+      settings: { ...s.settings, uiLanguage: 'ko' as const, model: DEFAULT_SETTINGS.model },
       view: 'main' as const,
     }));
   });
@@ -157,7 +159,7 @@ describe('OllamaSetupWizard 선택 설치', () => {
     // 사용자가 exaone3.5:2.4b 같은 작은 태그를 수동 설치한 경우 재다운로드하지 않는다
     // (beforeEach 의 mockResolvedValueOnce([]) 큐를 비우기 위해 reset 후 재설정)
     ollamaMock.listModels.mockReset();
-    ollamaMock.listModels.mockResolvedValue(['gemma3:4b', 'exaone3.5:2.4b']);
+    ollamaMock.listModels.mockResolvedValue(['gemma4:e2b', 'exaone3.5:2.4b']);
     const user = userEvent.setup();
     render(<OllamaSetupWizard />);
 
@@ -168,7 +170,7 @@ describe('OllamaSetupWizard 선택 설치', () => {
     expect(ollamaMock.pullModel).toHaveBeenCalledWith('nomic-embed-text');
   });
 
-  it('R43 F1: gemma3n 만 설치된 경우 gemma3 으로 오인하지 않고 pull 한다', async () => {
+  it('R43 F1: gemma3n 만 설치된 경우 종전 기본 모델(gemma3)로 오인하지 않고 기본 모델을 pull 한다', async () => {
     ollamaMock.listModels.mockReset();
     ollamaMock.listModels.mockResolvedValue(['gemma3n:e4b']);
     const user = userEvent.setup();
@@ -176,7 +178,47 @@ describe('OllamaSetupWizard 선택 설치', () => {
 
     await user.click(screen.getByText(t('setup.start')));
 
-    await waitFor(() => expect(ollamaMock.pullModel).toHaveBeenCalledWith('gemma3'));
+    await waitFor(() => expect(ollamaMock.pullModel).toHaveBeenCalledWith('gemma4:e2b'));
+  });
+
+  it('태그가 다른 gemma4(latest=e4b)는 기본 모델이 아니다 — 기본 모델을 pull 한다', async () => {
+    ollamaMock.listModels.mockReset();
+    ollamaMock.listModels.mockResolvedValue(['gemma4:latest', 'nomic-embed-text:latest']);
+    const user = userEvent.setup();
+    render(<OllamaSetupWizard />);
+
+    await user.click(screen.getByText(t('setup.start')));
+
+    await waitFor(() => expect(screen.getByText(t('setup.done'))).toBeTruthy());
+    expect(ollamaMock.pullModel.mock.calls.map((c) => c[0])).toEqual(['gemma4:e2b']);
+  });
+
+  // 기본 모델을 gemma3 → gemma4:e2b 로 바꾼 뒤: Ollama 가 꺼진 채 앱을 켠 기존 사용자는 이 마법사로 들어온다.
+  // 여기서 새 기본 모델을 "빠진 모델" 로 보고 받으면 4.6GB 를 강제로 받게 된다.
+  it('종전 기본 모델이 깔린 기기: 새 기본 모델을 받지 않고, 설정을 쓰던 모델로 맞춘다', async () => {
+    ollamaMock.listModels.mockReset();
+    ollamaMock.listModels.mockResolvedValue(['gemma3:latest']);
+    ollamaMock.getStatus.mockResolvedValue({
+      installed: true, running: true, models: ['gemma3:latest', 'nomic-embed-text:latest'],
+    });
+    const user = userEvent.setup();
+    render(<OllamaSetupWizard />);
+
+    await user.click(screen.getByText(t('setup.start')));
+
+    await waitFor(() => expect(screen.getByText(t('setup.done'))).toBeTruthy());
+    expect(ollamaMock.pullModel.mock.calls.map((c) => c[0])).toEqual(['nomic-embed-text']);
+    expect(useAppStore.getState().settings.model).toBe('gemma3');
+  });
+
+  it('새 기기: 설치가 끝나도 설정의 모델은 기본 모델 그대로다', async () => {
+    const user = userEvent.setup();
+    render(<OllamaSetupWizard />);
+
+    await user.click(screen.getByText(t('setup.start')));
+
+    await waitFor(() => expect(screen.getByText(t('setup.done'))).toBeTruthy());
+    expect(useAppStore.getState().settings.model).toBe('gemma4:e2b');
   });
 
   it('R43: pull 실패 → 에러 화면 → 재시도로 복구', async () => {
@@ -202,7 +244,7 @@ describe('OllamaSetupWizard 선택 설치', () => {
     ollamaMock.listModels
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
-      .mockResolvedValue(['gemma3', 'nomic-embed-text']);
+      .mockResolvedValue([DEFAULT_OLLAMA_MODEL, 'nomic-embed-text']);
     const user = userEvent.setup();
     render(<OllamaSetupWizard />);
 

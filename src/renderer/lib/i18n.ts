@@ -124,7 +124,7 @@ export const _translations = {
   'summary.pageRangeMarker': { ko: '[알림 — 이 요약은 {range}만 대상으로 합니다]', en: '[Note — this summary covers only {range}]' },
   'summary.partialSaved': { ko: '중단된 요약을 생성된 부분까지 저장했습니다.', en: 'Saved the interrupted summary up to the portion that was generated.' },
   // Vision 실패 시 전체 요약을 막지 않고 텍스트 전용으로 강등할 때의 비차단 안내.
-  'ai.imageAnalysisSkipped': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 (Vision 모델 없음/실패 — llava 등 설치 시 이미지 포함).', en: 'Skipped image analysis and summarized text only (no/failed Vision model — install e.g. llava to include images).' },
+  'ai.imageAnalysisSkipped': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 (Vision 모델 없음/실패 — 모델을 gemma4:e2b 로 바꾸거나 llava 를 설치하면 이미지 포함).', en: 'Skipped image analysis and summarized text only (no/failed Vision model — switch the model to gemma4:e2b or install llava to include images).' },
   'ai.summaryTimeout': { ko: '요약 시간이 초과되었습니다. 생성된 부분까지 표시됩니다. 청크 크기를 줄이거나 경량 모델을 사용해보세요.', en: 'Summary timed out. The portion generated so far is shown. Try reducing chunk size or using a lighter model.' },
   'ai.ollamaNotRunning': { ko: 'Ollama가 실행 중이 아닙니다. 설정을 확인해주세요.', en: 'Ollama is not running. Please check your settings.' },
   'ai.apiKeyMissing': { ko: '{provider} API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.', en: '{provider} API key is not set. Please enter it in Settings.' },
@@ -274,8 +274,8 @@ export const _translations = {
   'selector.pageRangeAria': { ko: '시작 {unit}', en: 'Start {unit}' },
   'selector.pageRangeAriaEnd': { ko: '끝 {unit}', en: 'End {unit}' },
   'selector.modelWarning': {
-    ko: '{model}은 한국어 특화 모델이라 다른 언어 출력이 제한적입니다. 설정에서 gemma3 또는 qwen3.5로 변경하면 더 나은 결과를 얻을 수 있습니다.',
-    en: '{model} is a Korean-specialized model with limited multilingual output. Switch to gemma3 or qwen3.5 in settings for better results.',
+    ko: '{model}은 한국어 특화 모델이라 다른 언어 출력이 제한적입니다. 설정에서 gemma4 또는 qwen3.5로 변경하면 더 나은 결과를 얻을 수 있습니다.',
+    en: '{model} is a Korean-specialized model with limited multilingual output. Switch to gemma4 or qwen3.5 in settings for better results.',
   },
 
   // ─── SummaryViewer ───
@@ -429,7 +429,7 @@ export const _translations = {
   'settings.model': { ko: '모델', en: 'Model' },
   'settings.apiBilling': { ko: 'API 사용량에 따라 요금이 부과됩니다.', en: 'Charges apply based on API usage.' },
   'settings.noModels': { ko: 'Ollama에 설치된 모델이 없습니다. 아래에서 모델을 추가해주세요.', en: 'No models installed in Ollama. Please add a model below.' },
-  'settings.modelRecommend': { ko: '한국어 요약에는 gemma3, qwen3.5 모델을 권장합니다.', en: 'gemma3 and qwen3.5 are recommended for Korean summaries.' },
+  'settings.modelRecommend': { ko: '한국어 요약에는 gemma4, qwen3.5 모델을 권장합니다.', en: 'gemma4 and qwen3.5 are recommended for Korean summaries.' },
   'settings.dismissPullError': { ko: '오류 메시지 닫기', en: 'Dismiss error message' },
   'settings.closePanel': { ko: '설정 패널 닫기', en: 'Close settings panel' },
   'settings.apiKeyMgmt': { ko: 'API 키 관리', en: 'API Key Management' },
@@ -449,12 +449,13 @@ export const _translations = {
   'settings.ollamaStopped': { ko: '⚠️ 중지됨', en: '⚠️ Stopped' },
   'settings.installedModels': { ko: '설치된 모델', en: 'Installed models' },
   'settings.recommendedModels': { ko: '추천 모델 (클릭하여 설치):', en: 'Recommended models (click to install):' },
+  'settings.defaultModelDesc': { ko: '기본 모델 · 한국어 우수 (약 4.6GB)', en: 'Default · good Korean (~4.6GB)' },
   'settings.koreanGood': { ko: '한국어 우수 (약 3.3GB)', en: 'Good Korean (~3.3GB)' },
   'settings.multilingual': { ko: '다국어·멀티모달 (약 3.4GB)', en: 'Multilingual · multimodal (~3.4GB)' },
   'settings.koreanSpecial': { ko: '한국어 특화 (약 4.8GB)', en: 'Korean specialized (~4.8GB)' },
   'settings.generalLight': { ko: '범용 경량', en: 'General lightweight' },
   'settings.ultraLight': { ko: '초경량', en: 'Ultra light' },
-  'settings.modelPlaceholder': { ko: '모델명 (예: gemma3)', en: 'Model name (e.g., gemma3)' },
+  'settings.modelPlaceholder': { ko: '모델명 (예: gemma4:e2b)', en: 'Model name (e.g., gemma4:e2b)' },
   'settings.downloading': { ko: '다운로드 중...', en: 'Downloading...' },
   'settings.addModel': { ko: '모델 추가', en: 'Add model' },
   'settings.restartOllama': { ko: 'Ollama 재시작', en: 'Restart Ollama' },
@@ -491,7 +492,7 @@ export const _translations = {
   },
   'settings.imageAnalysis': { ko: '이미지 분석', en: 'Image Analysis' },
   'settings.imageAnalysisLabel': { ko: '문서 이미지 자동 분석', en: 'Auto-analyze document images' },
-  'settings.imageAnalysisDesc': { ko: 'Vision 지원 모델 필요 (llava, Claude, GPT-4o, Gemini 등)', en: 'Requires Vision model (llava, Claude, GPT-4o, Gemini, etc.)' },
+  'settings.imageAnalysisDesc': { ko: 'Vision 지원 모델 필요 (gemma4, llava, Claude, GPT-4o, Gemini 등)', en: 'Requires Vision model (gemma4, llava, Claude, GPT-4o, Gemini, etc.)' },
   'settings.ocrTitle': { ko: '스캔 PDF OCR', en: 'Scanned PDF OCR' },
   'settings.ocrLabel': { ko: '스캔 PDF 자동 텍스트 인식 (OCR)', en: 'Auto text recognition for scanned PDFs (OCR)' },
   'settings.ocrDesc': {
@@ -531,7 +532,7 @@ export const _translations = {
   'setup.downloadKorean': { ko: '한국어 특화 AI 모델 다운로드 ({model})', en: 'Download Korean-specialized AI model ({model})' },
   'setup.downloadEmbed': { ko: 'RAG 임베딩 모델 다운로드 ({model})', en: 'Download RAG embedding model ({model})' },
   'setup.koreanOption': { ko: '한국어 특화 모델 함께 설치 ({model}, 약 4.8GB)', en: 'Also install the Korean-specialized model ({model}, ~4.8GB)' },
-  'setup.koreanOptionDesc': { ko: '한국어 기반 자료를 주로 분석한다면 함께 설치하는 것을 권장합니다. 기본 모델(gemma3)도 한국어를 지원하지만, 한국어 요약 품질은 이 모델이 더 좋습니다. 나중에 설정 → 모델 관리에서 언제든 추가할 수 있습니다.', en: 'Recommended if you mainly analyze Korean documents. The base model (gemma3) also supports Korean, but this model produces better Korean summaries. You can add it anytime later in Settings → Model Management.' },
+  'setup.koreanOptionDesc': { ko: '한국어에 특화된 모델입니다. 기본 모델(gemma4)도 한국어를 지원하므로 꼭 설치할 필요는 없습니다. 나중에 설정 → 모델 관리에서 언제든 추가할 수 있습니다.', en: 'A Korean-specialized model. The base model (gemma4) also supports Korean, so this is optional. You can add it anytime later in Settings → Model Management.' },
   'setup.checkingOllama': { ko: 'Ollama 설치 여부를 확인하고 있습니다...', en: 'Checking Ollama installation...' },
   'setup.installingOllama': { ko: 'Ollama를 다운로드하고 설치합니다. 관리자 권한 팝업이 나타나면 승인해주세요.', en: 'Downloading and installing Ollama. Please approve the admin prompt if it appears.' },
   'setup.ollamaInstallFail': { ko: 'Ollama 설치에 실패했습니다.', en: 'Failed to install Ollama.' },
@@ -548,7 +549,7 @@ export const _translations = {
   'setup.hint.installFail': { ko: '설치 중 오류가 발생했습니다. 관리자 권한 승인 여부와 네트워크를 확인하세요.', en: 'Installation error. Check admin permissions and network.' },
   'setup.hint.notRunning': { ko: 'Ollama 서비스가 시작되지 않았습니다. PC 재시작 후 다시 시도하세요.', en: 'Ollama service failed to start. Restart PC and try again.' },
   'setup.hint.modelNotFound': { ko: '모델을 찾을 수 없습니다. 네트워크 연결 후 다시 시도하세요.', en: 'Model not found. Check network and try again.' },
-  'setup.hint.pullFail': { ko: '모델 다운로드 실패. 디스크 공간(기본 구성 최소 4GB, 한국어 특화 모델 포함 시 약 9GB)과 네트워크를 확인하세요.', en: 'Model download failed. Check disk space (min 4GB for the default setup, ~9GB with the Korean-specialized model) and network.' },
+  'setup.hint.pullFail': { ko: '모델 다운로드 실패. 디스크 공간(기본 구성 최소 5GB, 한국어 특화 모델 포함 시 약 10GB)과 네트워크를 확인하세요.', en: 'Model download failed. Check disk space (min 5GB for the default setup, ~10GB with the Korean-specialized model) and network.' },
   'setup.downloadReady': { ko: '다운로드 준비 중...', en: 'Preparing download...' },
   // ─── main 프로세스 구조화 진행 이벤트 (R44: R43 후속 F3/F8) — translateMainProgress 가 매핑 ───
   'mainprog.downloadingInstaller': { ko: 'Ollama 인스톨러 다운로드 중...', en: 'Downloading the Ollama installer...' },
@@ -575,7 +576,7 @@ export const _translations = {
   'mainerr.fileOpenFailed': { ko: '파일을 열 수 없습니다.', en: 'The file could not be opened.' },
   // ─── main 프로세스 구조화 에러 (pullModel errorKey) — translateMainError 가 매핑 ───
   'mainerr.pullInProgress': { ko: '다른 모델 다운로드가 이미 진행 중입니다. 완료 후 다시 시도해주세요.', en: 'Another model download is already in progress. Please try again after it finishes.' },
-  'mainerr.pullTimeout': { ko: '모델 다운로드 타임아웃 (30분). 네트워크를 확인 후 다시 시도해주세요.', en: 'Model download timed out (30 min). Check your network and try again.' },
+  'mainerr.pullTimeout': { ko: '모델 다운로드 타임아웃 (45분). 네트워크를 확인 후 다시 시도해주세요.', en: 'Model download timed out (45 min). Check your network and try again.' },
   'mainerr.pullFailed': { ko: '모델 다운로드 실패: {detail}', en: 'Model download failed: {detail}' },
   'mainerr.pullCancelled': { ko: '모델 다운로드가 취소되었습니다.', en: 'Model download was cancelled.' },
   // R45(R44 후속): install 계열 에러도 errorKey 이행 — 영어 UI 에 한국어 설치 에러가 남던 잔존 경로

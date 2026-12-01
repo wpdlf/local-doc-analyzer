@@ -12,7 +12,7 @@ import { app, BrowserWindow } from 'electron';
 import { psQuotePath } from './ps-quote';
 // R37 P6 (v0.18.23): pull 진행 출력 파싱 로직 분리 (QA M5) — 위 ps-quote 와 동일 사유.
 // `__tests__/ollama-pull-progress.test.ts` 가 ANSI/개행/퍼센트/상태 매핑 회귀를 가드.
-import { extractLastLine, toProgressEvent } from './ollama-pull-progress';
+import { extractLastLine, toProgressEvent, extractPullError } from './ollama-pull-progress';
 import type { MainProgressEvent } from './ollama-pull-progress';
 
 interface OllamaStatusResult {
@@ -721,7 +721,9 @@ export class OllamaManager {
   // 함께 반환 — renderer 가 i18n(mainerr.<key>)으로 현재 UI 언어 메시지를 렌더한다.
   async pullModel(model: string): Promise<{ success: boolean; error?: string; errorKey?: string; errorParams?: Record<string, string> }> {
     const ollamaPath = this.getOllamaPath();
-    const PULL_TIMEOUT_MS = 1800000; // 30분
+    // 전체 시간 제한(진행 여부와 무관). 기본 모델이 3.3GB → 4.6GB 로 커질 때 30분 → 45분으로 늘렸다 —
+    // 30분 그대로면 받을 수 있는 최저 회선 속도가 14.7 → 20.4Mbps 로 올라간다(45분이면 13.6Mbps).
+    const PULL_TIMEOUT_MS = 45 * 60 * 1000;
 
     // 재진입 가드 — 이미 pull 이 진행 중이면 두 번째 요청은 첫 번째 proc 참조를 덮어쓰지
     // 않고 즉시 실패한다. 이전 구현은 this.pullProcess 단일 슬롯에 덮어쓰기만 해서
@@ -743,17 +745,22 @@ export class OllamaManager {
       this.pullProcess = proc;
       this.pullCancelRequested = false;
       let lastProgress = '';
+      // 실패 사유를 찾을 출력의 끝부분. 사유는 맨 끝에 오므로 끝만 둔다(진행 프레임은 수 MB 까지 쌓인다).
+      const OUTPUT_TAIL_CHARS = 4096;
+      let outputTail = '';
+      const keepTail = (text: string) => { outputTail = (outputTail + text).slice(-OUTPUT_TAIL_CHARS); };
 
       const timeout = setTimeout(() => {
         // killPullProcess 를 사용해 Windows taskkill /F /T 경로와 통일 — 향후 ollama pull 이
         // 헬퍼 자식을 spawn 하더라도 프로세스 트리 전체가 종료된다.
         this.killPullProcess().catch(() => { /* 이미 죽은 프로세스 무시 */ });
-        safeResolve({ success: false, error: '모델 다운로드 타임아웃 (30분). 네트워크를 확인 후 다시 시도해주세요.', errorKey: 'pullTimeout' });
+        safeResolve({ success: false, error: '모델 다운로드 타임아웃 (45분). 네트워크를 확인 후 다시 시도해주세요.', errorKey: 'pullTimeout' });
       }, PULL_TIMEOUT_MS);
 
       // ANSI 제거 · \r\n 혼용 분할 · 퍼센트/상태 매핑은 ./ollama-pull-progress 로 분리 (M5).
 
       proc.stdout?.on('data', (data: Buffer) => {
+        keepTail(data.toString());
         const line = extractLastLine(data.toString());
         if (line && line !== lastProgress) {
           lastProgress = line;
@@ -762,6 +769,7 @@ export class OllamaManager {
       });
 
       proc.stderr?.on('data', (data: Buffer) => {
+        keepTail(data.toString());
         const line = extractLastLine(data.toString());
         if (line && line !== lastProgress) {
           lastProgress = line;
@@ -785,7 +793,14 @@ export class OllamaManager {
           // 취소로 보고해 renderer 가 빨간 에러 배너를 띄우지 않도록 한다.
           safeResolve({ success: false, error: '모델 다운로드가 취소되었습니다.', errorKey: 'pullCancelled' });
         } else {
-          safeResolve({ success: false, error: `모델 다운로드 실패 (exit code: ${code})`, errorKey: 'pullFailed', errorParams: { detail: `exit code: ${code}` } });
+          // Ollama 가 적어 준 사유가 있으면 함께 싣는다 — 없을 때의 문구는 종전 그대로.
+          const reason = extractPullError(outputTail);
+          if (reason) {
+            const detail = `${reason} (exit code: ${code})`;
+            safeResolve({ success: false, error: `모델 다운로드 실패: ${detail}`, errorKey: 'pullFailed', errorParams: { detail } });
+          } else {
+            safeResolve({ success: false, error: `모델 다운로드 실패 (exit code: ${code})`, errorKey: 'pullFailed', errorParams: { detail: `exit code: ${code}` } });
+          }
         }
       });
     });

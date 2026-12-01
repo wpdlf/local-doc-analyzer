@@ -77,6 +77,19 @@ describe('i18n key parity (ko/en) · 런타임 검증 (주)', () => {
 
 // ─── 런타임 t() 동작 ───
 
+// 2026-12: 기본 모델(gemma4:e2b)이 이미지를 읽게 됐다. 이미지 분석을 못 했을 때의 안내가 전용 모델(llava) 설치만
+// 권하면, 이미 깔려 있는 기본 모델로 바꾸면 된다는 가장 쉬운 길을 사용자가 알 수 없다.
+describe('이미지 분석 안내 문구', () => {
+  it.each(['ai.imageAnalysisSkipped', 'settings.imageAnalysisDesc'])('%s 는 gemma4 와 llava 를 둘 다 알려 준다', async (key) => {
+    const { _translations } = await import('../i18n');
+    const entry = (_translations as Record<string, { ko: string; en: string }>)[key]!;
+    for (const text of [entry.ko, entry.en]) {
+      expect(text).toContain('gemma4');
+      expect(text).toContain('llava');
+    }
+  });
+});
+
 describe('t() 런타임 동작', () => {
   beforeEach(async () => {
     // 모듈 캐시 리셋 없이도 상태만 초기화하면 됨 — store 는 모듈 싱글톤.

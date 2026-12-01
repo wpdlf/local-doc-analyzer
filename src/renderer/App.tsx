@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAppStore } from './lib/store';
-import { KOREAN_RECOMMENDED_MODELS, INITIAL_INSTALL_MODELS, matchesModel } from './types';
+import { KOREAN_RECOMMENDED_MODELS, missingInitialModels } from './types';
+import { keepLegacyDefaultModel } from './lib/default-model';
 import { t, useT, translateMainError } from './lib/i18n';
 import { PdfUploader } from './components/PdfUploader';
 import { RecentDocuments } from './components/RecentDocuments';
@@ -149,9 +150,8 @@ export default function App() {
     const ensureDefaultModels = async (installedModels: string[]) => {
       // R43 F1: 콜론 경계 매칭 — startsWith 는 'gemma3' 가 'gemma3n:e4b' 와 오매칭되어
       // 기본 모델 미설치 상태가 영구히 보정되지 않던 결함.
-      const missing = INITIAL_INSTALL_MODELS.filter(
-        (model) => !installedModels.some((m) => matchesModel(m, model)),
-      );
+      // 종전 기본 모델(gemma3)이 깔린 기기는 새 기본 모델을 받지 않는다 — missingInitialModels 참조.
+      const missing = missingInitialModels(installedModels);
       if (missing.length === 0) return;
 
       setBgModelLoading(true);
@@ -214,6 +214,9 @@ export default function App() {
         if (currentSettings.provider === 'ollama' && (!status.installed || !status.running || status.models.length === 0)) {
           setView('setup');
         } else if (status.running) {
+          // 기존 설치는 쓰던 모델(gemma3)을 그대로 쓴다 — 설정을 저장한 적 없는 사용자는 업데이트 뒤
+          // 모델이 새 기본값으로 읽히는데 그 모델은 깔려 있지 않다. 받기 전에 먼저 고정한다.
+          keepLegacyDefaultModel(status.models);
           ensureDefaultModels(status.models).catch(() => {
             if (!aborted) setBgModelSync(null);
           });

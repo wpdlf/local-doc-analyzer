@@ -291,17 +291,68 @@ export interface AppError {
   details?: string;
 }
 
+/**
+ * Ollama 기본 모델 (4.6GB). 태그를 적는 이유: bare 'gemma4' 는 latest(e4b, 6.6GB)로 받아진다.
+ * main/index.ts 의 `defaultSettings.model` 과 같은 값이어야 한다(settings-defaults-drift.test 가 지킨다).
+ *
+ * gemma3 에서 바꾼 근거(실측 2026-11-30, 실문서 6종 · 앱 파이프라인 그대로 · thinking 끔 — main 의
+ * `ollamaThinkOption` 참조): 요약 시간이 절반 아래다(408초 대 871초). 지어낸 약어 풀이와 같은 줄 되풀이가
+ * 없고(gemma3 는 되풀이 줄 40개), 창을 넘겨 잘린 단계도 없다(0 대 2). 헤딩으로 구조를 잡는다(29 대 5개).
+ * 그래픽 메모리는 오히려 덜 쓴다(3.3GB 대 4.1GB, 2026-10-30 측정).
+ * 치르는 값: 내려받기 +1.3GB, Ollama 0.30.9 이상 요구, 그리고 옮겨 적는 숫자가 적다(105 대 182종).
+ */
+export const DEFAULT_OLLAMA_MODEL = 'gemma4:e2b';
+
+/** v1.12 까지의 기본 모델. 이것이 깔린 기기는 "기존 설치" 로 보고 새 기본 모델을 강제로 받게 하지 않는다. */
+export const LEGACY_DEFAULT_OLLAMA_MODEL = 'gemma3';
+
 // 한국어 성능이 우수한 Ollama 추천 모델 — "보급형 크기(3~5GB)" 큐레이션.
 // R45: qwen2.5 → qwen3.5:4b 세대교체. 태그를 명시하는 이유: bare 'qwen3.5' 는 기본 태그
 // (9b, 6.6GB)로 설치돼 목록의 크기 대역을 벗어난다. 소비자 매칭 주의 — App.tsx 힌트는
 // 베이스명 비교이므로 항목의 베이스(`split(':')[0]`)와 대조해야 한다.
-// gemma4 는 최소 변형이 7.2GB(e2b)라 보류 — 소형 변형 출시 시 재검토.
-export const KOREAN_RECOMMENDED_MODELS = ['gemma3', 'qwen3.5:4b', 'exaone3.5'];
+// 종전 기본 모델(gemma3)을 남겨 두는 이유: 빼면 그것을 쓰는 기존 사용자에게 한국어 문서를 열 때마다
+// "모델을 바꾸라" 는 안내가 뜬다.
+export const KOREAN_RECOMMENDED_MODELS = [DEFAULT_OLLAMA_MODEL, LEGACY_DEFAULT_OLLAMA_MODEL, 'qwen3.5:4b', 'exaone3.5'];
 
-// 초기 설치 시 반드시 다운로드할 모델 (범용 요약 + RAG 임베딩, 약 3.6GB).
+// 초기 설치 시 반드시 다운로드할 모델 (범용 요약 + RAG 임베딩, 약 4.9GB).
 // exaone3.5(약 4.8GB)는 한국어 특화 품질 부스터라 첫 설치에서 선택 옵션으로 분리 —
 // App.tsx 의 ensureDefaultModels 백그라운드 재설치 대상에서도 제외된다.
-export const INITIAL_INSTALL_MODELS = ['gemma3', 'nomic-embed-text'] as const;
+export const INITIAL_INSTALL_MODELS = [DEFAULT_OLLAMA_MODEL, 'nomic-embed-text'] as const;
+
+/**
+ * `wanted` 중 아직 받아야 하는 모델.
+ *
+ * 종전 기본 모델이 깔려 있고 새 기본 모델이 없는 기기는 기존 설치다 — 기본 채팅 모델은 이미 있다고 본다.
+ * 이 예외가 없으면 기본 모델을 바꾼 버전으로 올린 사용자 전원이 다음 기동에 4.6GB 를 백그라운드로 받는다
+ * (ensureDefaultModels 와 설치 마법사가 이 목록에서 빠진 것을 받으므로). 쓰지도 않을 모델이다.
+ */
+export function missingInitialModels(
+  installed: readonly string[],
+  wanted: readonly string[] = INITIAL_INSTALL_MODELS,
+): string[] {
+  const has = (base: string): boolean => installed.some((m) => matchesModel(m, base));
+  return wanted.filter((model) => {
+    if (has(model)) return false;
+    return !(model === DEFAULT_OLLAMA_MODEL && has(LEGACY_DEFAULT_OLLAMA_MODEL));
+  });
+}
+
+/**
+ * 설정의 모델이 새 기본값인데 그 모델은 없고 종전 기본 모델만 깔려 있으면, 대신 쓸 종전 모델의 이름. 아니면 null.
+ *
+ * 설정을 한 번도 저장하지 않은 사용자는 settings.json 에 model 이 없어, 업데이트하면 모델이 새 기본값으로
+ * 읽힌다. 그 모델은 깔려 있지 않으므로 요약이 "모델 없음" 으로 실패한다 — 멀쩡히 쓰던 gemma3 이 있는데도.
+ * 호출부는 돌려받은 이름을 설정에 저장해 고정한다(한 번 저장되면 이 함수는 다시 null 을 낸다).
+ *
+ * latest 가 아닌 태그만 깔려 있으면 그 이름을 그대로 돌려준다 — bare 'gemma3' 은 Ollama 가 latest 로 풀어 404 다.
+ */
+export function legacyModelToKeep(settingsModel: string, installed: readonly string[]): string | null {
+  if (settingsModel !== DEFAULT_OLLAMA_MODEL) return null;
+  if (installed.some((m) => matchesModel(m, DEFAULT_OLLAMA_MODEL))) return null;
+  const legacy = LEGACY_DEFAULT_OLLAMA_MODEL;
+  if (installed.some((m) => m === legacy || m === `${legacy}:latest`)) return legacy;
+  return installed.find((m) => matchesModel(m, legacy)) ?? null;
+}
 
 // 첫 설치 마법사에서 선택 설치로 제공하는 한국어 특화 모델.
 // 미설치 시에도 설정 → 모델 관리에서 언제든 추가 가능.
@@ -457,7 +508,7 @@ export interface PersistedSession {
 // 기본 설정값
 export const DEFAULT_SETTINGS: AppSettings = {
   provider: 'ollama',
-  model: 'gemma3',
+  model: DEFAULT_OLLAMA_MODEL,
   ollamaBaseUrl: 'http://localhost:11434',
   theme: 'system',
   uiLanguage: 'ko',

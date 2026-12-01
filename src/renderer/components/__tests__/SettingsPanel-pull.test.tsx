@@ -96,3 +96,61 @@ describe('SettingsPanel 수동 pull 취소 (R44 I-1/I-4)', () => {
     });
   });
 });
+
+// 기본 모델을 gemma3 → gemma4:e2b 로 바꾼 뒤: 기존 사용자는 쓰던 gemma3 을 그대로 쓰고 새 모델을 강제로
+// 받지 않는다(types 의 missingInitialModels). 그 사용자가 새 모델을 받는 길은 이 추천 칩 하나다.
+describe('SettingsPanel 추천 모델 칩 — 기본 모델', () => {
+  beforeEach(() => {
+    useAppStore.setState((s) => ({
+      settings: { ...s.settings, provider: 'ollama' as const, theme: 'light' as const, model: 'gemma3' },
+      ollamaStatus: { installed: true, running: true, models: ['gemma3:latest'] },
+    }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    useAppStore.setState((s) => ({
+      settings: { ...s.settings, theme: 'system' as const, model: 'gemma4:e2b' },
+      ollamaStatus: { installed: false, running: false, models: [] },
+      view: 'main' as const,
+    }));
+  });
+
+  it('종전 모델만 깔린 기기에는 기본 모델 칩이 맨 앞에 보이고, 누르면 받을 모델명에 들어간다', async () => {
+    const user = userEvent.setup();
+    render(<SettingsPanel />);
+
+    const chip = await screen.findByRole('button', { name: /^gemma4:e2b / });
+    expect(chip.textContent).toContain('4.6GB');
+    // 설치된 종전 모델은 칩에서 빠진다
+    expect(screen.queryByRole('button', { name: /^gemma3 / })).toBeNull();
+    // 칩은 추천 순서대로 — 기본 모델이 첫 번째
+    const chips = screen.getAllByRole('button').filter((b) => /\(.*\)$/.test(b.textContent ?? ''));
+    expect(chips[0]).toBe(chip);
+
+    await user.click(chip);
+    expect((screen.getByPlaceholderText(t('settings.modelPlaceholder')) as HTMLInputElement).value).toBe('gemma4:e2b');
+  });
+
+  it('기본 모델이 깔려 있으면 그 칩은 없고, 종전 모델 칩이 더 가벼운 선택지로 남는다', async () => {
+    ollamaMock.listModels.mockResolvedValueOnce(['gemma4:e2b']);
+    useAppStore.setState((s) => ({
+      settings: { ...s.settings, model: 'gemma4:e2b' },
+      ollamaStatus: { installed: true, running: true, models: ['gemma4:e2b'] },
+    }));
+    render(<SettingsPanel />);
+
+    const legacy = await screen.findByRole('button', { name: /^gemma3 / });
+    expect(legacy.textContent).toContain('3.3GB');
+    expect(screen.queryByRole('button', { name: /^gemma4:e2b / })).toBeNull();
+  });
+
+  it('안내 문구가 종전 모델만 권하지 않는다', () => {
+    for (const key of ['settings.modelRecommend', 'selector.modelWarning'] as const) {
+      const ko = t(key, { model: 'exaone3.5' });
+      expect(ko, key).toContain('gemma4');
+      expect(ko, key).not.toContain('gemma3');
+    }
+    expect(t('settings.modelPlaceholder')).toContain('gemma4:e2b');
+  });
+});

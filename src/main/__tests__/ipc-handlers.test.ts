@@ -1037,6 +1037,60 @@ describe('QA30: Vision/OCR 실패도 code/errorKey 를 전파한다', () => {
 });
 
 /**
+ * 2026-12: 기본 모델(gemma4:e2b)은 이미지를 읽는다. 종전에는 이름 목록(llava 류)에 없어 기본 설치만 한 사용자는
+ * 문서의 그림이 늘 건너뛰어지고 스캔 PDF 는 "Vision 모델이 필요합니다" 로 끝났다. 판정은 vision-model.ts 가 하고,
+ * 여기서는 두 핸들러가 그 결과로 실제 호출하는지를 본다.
+ */
+describe('Vision/OCR 에 쓸 Ollama 모델', () => {
+  const CHANNELS = [
+    ['ai:analyze-image', (): typeof H.ai.analyzeImage => H.ai.analyzeImage],
+    ['ai:ocr-page', (): typeof H.ai.analyzeImageForOcr => H.ai.analyzeImageForOcr],
+  ] as const;
+  const calledModel = (fn: { mock: { calls: unknown[][] } }): unknown => fn.mock.calls[fn.mock.calls.length - 1]?.[2];
+
+  it.each(CHANNELS)('%s: 선택한 모델이 gemma4:e2b 면 그 모델로 부른다 — 설치 목록은 조회하지 않는다', async (channel, fnOf) => {
+    H.settings.load.mockResolvedValue({ provider: 'ollama', model: 'gemma4:e2b', ollamaBaseUrl: 'http://localhost:11434' });
+    H.ollama.listModels.mockClear();
+    fnOf().mockClear();
+    fnOf().mockResolvedValueOnce('결과');
+    expect(await invoke(channel, 'a'.repeat(200), 'rid-g4')).toMatchObject({ success: true });
+    expect(calledModel(fnOf())).toBe('gemma4:e2b');
+    expect(H.ollama.listModels).not.toHaveBeenCalled();
+  });
+
+  it.each(CHANNELS)('%s: 선택한 모델이 이미지를 못 읽으면 설치된 전용 Vision 모델로 부른다', async (channel, fnOf) => {
+    H.settings.load.mockResolvedValue({ provider: 'ollama', model: 'exaone3.5', ollamaBaseUrl: 'http://localhost:11434' });
+    H.ollama.listModels.mockResolvedValue(['exaone3.5:latest', 'gemma4:e2b', 'llava:13b']);
+    fnOf().mockClear();
+    fnOf().mockResolvedValueOnce('결과');
+    expect(await invoke(channel, 'a'.repeat(200), 'rid-ll')).toMatchObject({ success: true });
+    expect(calledModel(fnOf())).toBe('llava:13b');
+  });
+
+  it.each(CHANNELS)('%s: 고르지 않은 gemma4 를 대신 쓰지는 않는다 — 쓸 모델이 없다고 안내한다', async (channel, fnOf) => {
+    H.settings.load.mockResolvedValue({ provider: 'ollama', model: 'exaone3.5', ollamaBaseUrl: 'http://localhost:11434' });
+    H.ollama.listModels.mockResolvedValue(['exaone3.5:latest', 'gemma4:e2b']);
+    fnOf().mockClear();
+    const r = await invoke(channel, 'a'.repeat(200), 'rid-no') as { success: boolean; error: string };
+    expect(r.success).toBe(false);
+    expect(fnOf()).not.toHaveBeenCalled();
+    // 안내는 두 길을 다 알려 준다: 기본 모델로 바꾸기, 전용 모델 설치하기
+    expect(r.error).toContain('gemma4:e2b');
+    expect(r.error).toContain('llava');
+  });
+
+  it('클라우드 프로바이더는 설정의 모델을 그대로 쓴다', async () => {
+    H.settings.load.mockResolvedValue({ provider: 'claude', model: 'claude-sonnet-4-5', ollamaBaseUrl: 'http://localhost:11434' });
+    H.ollama.listModels.mockClear();
+    H.ai.analyzeImage.mockClear();
+    H.ai.analyzeImage.mockResolvedValueOnce('결과');
+    await invoke('ai:analyze-image', 'a'.repeat(200), 'rid-cl');
+    expect(calledModel(H.ai.analyzeImage)).toBe('claude-sonnet-4-5');
+    expect(H.ollama.listModels).not.toHaveBeenCalled();
+  });
+});
+
+/**
  * QA30(C-6): apikey:has 가 "못 읽음" 과 "없음" 을 구분한다. 종전에는 AV 가 순간 잠그면 false 가
  * 되어 설정 화면이 "키 미저장" 으로 뜨고 클라우드가 "API 키를 설정해주세요" 를 띄웠다.
  */
