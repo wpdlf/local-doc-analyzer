@@ -1,24 +1,43 @@
 🌐 [한국어](README.ko.md) | **English**
 
-# 📄 Local Doc Analyzer
+<div align="center">
 
-**A local AI-powered document summarization tool that runs entirely on your PC.**
+<img src="resources/icon.png" width="88" alt="">
 
-Most AI summarization services require uploading your documents to an external server — this app runs **the AI inside your own computer**. Currently supports **PDF, Word, PowerPoint, and Hangul (한글 — both HWPX and the older binary .hwp)**.
+# Local Doc Analyzer
 
-- **Fully offline operation** — the Ollama local AI engine runs directly on your PC, so your documents never leave your machine
-- **Unified text + image analysis** — analyzes not only text but also embedded charts, diagrams, and tables with Vision AI. The default local model (gemma4) reads images itself, so no separate Vision model is needed
-- **Scanned PDF OCR** — image-based scanned PDFs are recognized page by page with Vision AI, including by the default local model
-- **RAG-based Q&A chat** — embedding-based semantic search finds the most relevant parts of your document, and answers are automatically verified against the source
-- **Page citations + document viewer** — summaries and answers carry `[p.12]` source citations; click one to open the original location instantly (a rendered page for PDFs, a text panel for Word/PowerPoint/Hangul documents). PDFs with a built-in table of contents (bookmarks) also get an outline sidebar for one-click navigation
-- **Summary mind-map** — flip any summary into an interactive mind-map of its heading structure; collapse/expand branches and click a node's `[p.N]` badge to jump to that page in the source viewer
-- **Formulas rendered as formulas** — mathematical notation the AI carries over from the source is typeset instead of left as raw LaTeX, in summaries, Q&A answers, and exported PDFs
-- **Multi-document tabs + cross-document Q&A** — open several documents as tabs and ask a single question across them; answers cite the source document and jump to the right page
-- **Collections + cross-document summaries** — save a set of documents as a named collection and reopen the whole tab set later; generate a unified summary or a comparison across the selected documents
-- **Automatic session save & restore** — reopen an analyzed document and your summary, Q&A history, and search index are restored instantly, with no re-summarization or re-embedding
-- **Search across all saved documents** — find a keyword across every saved document at once (page text + summaries + filenames) and jump straight to the matching page
-- **Safe for sensitive material** — exam papers, internal documents, paper drafts and other private files can be summarized with confidence
-- **Korean/English UI · external AI option** — switch to Claude/OpenAI/Gemini API easily when you need higher quality
+**Summarize and question your documents with an AI that runs on your own PC — nothing is uploaded.**
+
+PDF · Word · PowerPoint · Hangul (HWP / HWPX)
+
+[![Latest release](https://img.shields.io/github/v/release/wpdlf/local-doc-analyzer?label=release)](https://github.com/wpdlf/local-doc-analyzer/releases/latest)
+[![Tests](https://img.shields.io/github/actions/workflow/status/wpdlf/local-doc-analyzer/test.yml?branch=main&label=tests)](https://github.com/wpdlf/local-doc-analyzer/actions/workflows/test.yml)
+[![License](https://img.shields.io/github/license/wpdlf/local-doc-analyzer)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-0078D4)
+
+**[⬇ Download for Windows](https://github.com/wpdlf/local-doc-analyzer/releases/latest)** · [Install guide](#download--install)
+
+<img src="docs/images/screenshot-en.png" width="900" alt="The app showing a summary with page citations, a question answered below it, and the cited source page open on the right">
+
+</div>
+
+Most AI summarizers make you upload the file. This app runs the model on your own machine (through [Ollama](https://ollama.com)), so exam papers, internal documents, and paper drafts stay where they are. Cloud models (Claude, OpenAI, Gemini) are used only if you choose them.
+
+- **Nothing leaves your PC** — the default setup is fully local and keeps working offline once the model is downloaded. No account, no API key
+- **Every claim can be checked** — summaries and answers carry `[p.12]` citations; click one and the source opens at that page, so you can verify instead of trusting
+- **Reads Korean office documents** — Hangul (한글) files, both HWP 5.x and HWPX, alongside PDF, Word, and PowerPoint, with tables kept as tables
+- **Reads what isn't text** — charts, diagrams, and scanned pages are read by the same local model (image analysis and OCR); there is no separate Vision model to install
+- **Ask across documents** — RAG-based Q&A whose answers are checked against the source, multi-document tabs, saved collections, and search across everything you have analyzed
+
+<div align="center">
+
+<img src="docs/images/demo-en.gif" width="900" alt="Demo: opening a PDF, summarizing it, clicking a citation to open the source page, and asking a question">
+
+<sub>A real run with the default local model (gemma4:e2b) on a fictional sample report. The waiting is sped up — on a PC with a GPU the summary took about 20 seconds.</sub>
+
+</div>
+
+Also included: a summary mind map, formulas typeset as formulas, custom summary templates, Markdown/PDF export, and a Korean/English UI — see [Key Features](#key-features).
 
 This document has two parts — **[User Guide](#user-guide)** (install · usage · troubleshooting) | **[Developer Guide](#developer-guide)** (tech stack · architecture · security design)
 
@@ -252,7 +271,7 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 | API usage on PDFs went up after updating to v1.13.0 | Earlier versions extracted no pictures from PDFs, so image analysis did nothing for them. It now works, and with Claude, OpenAI, or Gemini each picture is a billed Vision request (up to 50 per document). Scanned pages of up to 4 megapixels are also described as images, in addition to OCR. Turn off **Image Analysis** in Settings if you don't want this |
 | I updated but the app still uses gemma3 | That is intended: an existing install keeps its model and is not made to download the new default (4.6GB). To switch, install `gemma4:e2b` under Settings → Model Management and select it |
 | A model download fails | The error now includes the reason Ollama gave. gemma4 needs Ollama 0.30.9 or newer — if the reason says your Ollama is too old, update it from [ollama.com](https://ollama.com) and retry. Also check disk space (about 5GB for the default setup) and the network; a single model download is given up to 45 minutes |
-| The mind map is empty | The mind map is built from the summary's headings, or from its bold sub-headings when there are fewer than two headings. A summary written as a flat list has neither — summarize again, or use a model that structures its output (in our samples gemma4:e2b always did; gemma3 did about half the time) |
+| The mind map is empty | The mind map is built from the summary's headings, or from its bold sub-headings when there are fewer than two headings. A summary written as a flat list has neither — summarize again, or use a model that structures its output. With gemma4:e2b this depends on the summary language: Korean summaries in our samples always had sub-headings, while three English summaries of one short document used plain section labels (`Key concepts:`) and produced an empty or one-item map. gemma3 structured its output about half the time |
 | API key error | Verify the key format in Settings. Claude: `sk-ant-...`, OpenAI: `sk-...`, Gemini: `AIza...` |
 | Claude/OpenAI/Gemini unavailable | Save the API key first, then select the provider |
 | Settings shows "Cannot verify key" | The key file could not be read at that moment — usually antivirus or a search indexer holding it briefly. The key has not been lost; reopen Settings in a moment. This is deliberately distinct from "no key saved" so a locked file never looks like a missing key |
