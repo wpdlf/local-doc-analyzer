@@ -4,13 +4,13 @@
 
 **A local AI-powered document summarization tool that runs entirely on your PC.**
 
-Most AI summarization services require uploading your documents to an external server — this app runs **the AI inside your own computer**. Currently supports **PDF, Word, PowerPoint, and HWPX (한글)**.
+Most AI summarization services require uploading your documents to an external server — this app runs **the AI inside your own computer**. Currently supports **PDF, Word, PowerPoint, and Hangul (한글 — both HWPX and the older binary .hwp)**.
 
 - **Fully offline operation** — the Ollama local AI engine runs directly on your PC, so your documents never leave your machine
-- **Unified text + image analysis** — analyzes not only text but also embedded charts, diagrams, and tables with Vision AI
-- **Scanned PDF OCR** — image-based scanned PDFs are recognized page by page with Vision AI
+- **Unified text + image analysis** — analyzes not only text but also embedded charts, diagrams, and tables with Vision AI. The default local model (gemma4) reads images itself, so no separate Vision model is needed
+- **Scanned PDF OCR** — image-based scanned PDFs are recognized page by page with Vision AI, including by the default local model
 - **RAG-based Q&A chat** — embedding-based semantic search finds the most relevant parts of your document, and answers are automatically verified against the source
-- **Page citations + document viewer** — summaries and answers carry `[p.12]` source citations; click one to open the original location instantly (a rendered page for PDFs, a text panel for Word/PowerPoint/HWPX documents). PDFs with a built-in table of contents (bookmarks) also get an outline sidebar for one-click navigation
+- **Page citations + document viewer** — summaries and answers carry `[p.12]` source citations; click one to open the original location instantly (a rendered page for PDFs, a text panel for Word/PowerPoint/Hangul documents). PDFs with a built-in table of contents (bookmarks) also get an outline sidebar for one-click navigation
 - **Summary mind-map** — flip any summary into an interactive mind-map of its heading structure; collapse/expand branches and click a node's `[p.N]` badge to jump to that page in the source viewer
 - **Formulas rendered as formulas** — mathematical notation the AI carries over from the source is typeset instead of left as raw LaTeX, in summaries, Q&A answers, and exported PDFs
 - **Multi-document tabs + cross-document Q&A** — open several documents as tabs and ask a single question across them; answers cite the source document and jump to the right page
@@ -42,13 +42,15 @@ This document has two parts — **[User Guide](#user-guide)** (install · usage 
 1. Download the Windows installer from the link above
 2. Run the downloaded file to install
 3. Launch the app from the desktop shortcut or Start menu
-4. On first run, the AI engine (Ollama), the base AI model (gemma3), and the RAG embedding model (nomic-embed-text) are installed automatically (~3.6GB) — just follow the prompts
-5. If you mainly analyze Korean documents, check the **Also install the Korean-specialized model (exaone3.5, ~4.8GB)** option on the setup screen for better Korean summaries. You can also add it later in Settings → Model Management
+4. On first run, the AI engine (Ollama), the base AI model (gemma4:e2b), and the RAG embedding model (nomic-embed-text) are installed automatically (~4.9GB) — just follow the prompts
+5. The setup screen also offers **Also install the Korean-specialized model (exaone3.5, ~4.8GB)**. The base model handles Korean too, so this is optional. You can add it later in Settings → Model Management
 
 <a id="smartscreen"></a>
 > **Windows SmartScreen notice**: Because an EV code-signing certificate is not yet in use, the first install may show a **"Windows protected your PC"** / **"Unknown publisher"** SmartScreen warning. This is expected — proceed via **More info → Run anyway**. You can verify the installer's authenticity with the [integrity verification](#installer-integrity-verification) below.
 
-> **Note**: Downloading the AI models requires about 3.6GB of disk space for the default setup (~8.4GB with the Korean-specialized model) and several minutes.
+> **Note**: Downloading the AI models requires about 4.9GB of disk space for the default setup (~9.7GB with the Korean-specialized model) and several minutes.
+
+> **Upgrading from v1.12 or earlier**: the default local model changed from gemma3 to gemma4:e2b in v1.13.0. An existing install keeps using gemma3 and does not download the new model. To switch, install `gemma4:e2b` under Settings → Model Management and select it. gemma4 needs Ollama 0.30.9 or newer — if your Ollama is older, the download error shows that reason, and updating Ollama from [ollama.com](https://ollama.com) fixes it.
 
 ### Automatic updates
 
@@ -77,7 +79,7 @@ gh attestation verify ./Local-Doc-Analyzer-Setup-x.x.x.exe --repo wpdlf/local-do
 ## How to Use
 
 ### 1. Upload a Document
-- **Drag & drop** a PDF, Word (.docx), PowerPoint (.pptx), or HWPX (한글, .hwpx) file onto the app window, click **Select File**, or press **Ctrl+O**
+- **Drag & drop** a PDF, Word (.docx), PowerPoint (.pptx), or Hangul (한글, .hwpx or .hwp) file onto the app window, click **Select File**, or press **Ctrl+O**
 - Previously analyzed documents appear in the **Recent Documents** list at the bottom of the upload screen; reopening the same document **automatically restores** its summary, Q&A, and search index
 - **Search across saved documents** — the search bar on the upload screen finds a keyword across every saved session (page text, summaries, filenames); results show matching pages with highlighted snippets — click one to open
 - **Multiple documents as tabs** — opening another document adds a tab at the top; click tabs to move between documents and continue each one's summary and Q&A (auto-saved and restored on switch). Use the `＋` button to add a document
@@ -93,7 +95,7 @@ gh attestation verify ./Local-Doc-Analyzer-Setup-x.x.x.exe --repo wpdlf/local-do
 
 ### 3. View & Save Results
 - The summary streams to the screen in real time
-- Switch between **Text** and **Mind map** with the toggle in the summary header — the mind-map turns the summary's headings into a collapsible tree you can navigate, with a `[p.N]` badge on each node to jump to the source page
+- Switch between **Text** and **Mind map** with the toggle in the summary header — the mind-map turns the summary's headings into a collapsible tree you can navigate, with a `[p.N]` badge on each node to jump to the source page. A short summary with no headings is mapped from its bold sub-headings instead
 - **Formulas are typeset** — the summary prompts ask the AI to carry important formulas over from the source, and those come back as mathematical notation rather than raw LaTeX. If one arrives malformed, only that fragment is marked in its original text; the rest of the summary keeps its formatting. Summaries saved before this existed are typeset too, the next time you open them
 - Save with **Export `.md`** or **Export PDF** (a formatted PDF with headings/tables/citations), or copy to clipboard with **Copy**
 - Closing the summary is non-destructive — it collapses to the document screen, and **View summary / Continue Q&A** reopens it with the Q&A thread intact
@@ -111,7 +113,7 @@ gh attestation verify ./Local-Doc-Analyzer-Setup-x.x.x.exe --repo wpdlf/local-do
 
 ### 5. Page Citations + Document Viewer
 - Every key fact in summaries and Q&A answers gets an automatic **`[p.12]`-style page citation**
-- **Click** a citation to open the **document viewer panel** on the right at that exact location — a rendered page for PDFs, or a text panel scrolled to the matching section for Word/PowerPoint/HWPX documents — verify potential AI hallucinations with one click
+- **Click** a citation to open the **document viewer panel** on the right at that exact location — a rendered page for PDFs, or a text panel scrolled to the matching section for Word/PowerPoint/Hangul documents — verify potential AI hallucinations with one click
 - **Outline navigation (PDF only)** — when a PDF carries a built-in table of contents (bookmarks), a ☰ button in the viewer opens an outline sidebar; click any heading to jump to its page (re-clicking the current section re-scrolls to it)
 - **Zoom** — `−` / `+` buttons in the viewer header (25% steps), `Ctrl`+mouse wheel (10% steps), or `Ctrl`+`=` / `Ctrl`+`-` / `Ctrl`+`0` while the viewer is open; 50–300%, click the percentage (or `Ctrl`+`0`) to return to fit-to-width (on very large pages such as engineering drawings the ceiling drops below 300% to protect memory, and the percentage shown is the scale actually rendered). The page you were reading stays in place when the scale changes, and the level is remembered across restarts — useful for small-print papers and scanned documents
 - Drag the center divider (or use the keyboard: Tab focus then `←`/`→`, `Home`/`End`) to adjust the split between 20–80%; the ratio is saved across restarts
@@ -146,20 +148,21 @@ To use an external AI:
 
 ## Document Image Analysis
 
-Charts, diagrams, tables, and photos embedded in PDF, Word, PowerPoint, and HWPX documents are analyzed automatically by Vision AI and incorporated into the summary.
+Charts, diagrams, tables, and photos embedded in PDF, Word, PowerPoint, and Hangul (HWPX/HWP) documents are analyzed automatically by Vision AI and incorporated into the summary.
 
 - Images are extracted from the document and semantically analyzed by a Vision model
 - Analysis results are merged into the surrounding text, improving summary quality
-- Image analysis can be toggled on/off in Settings
+- Image analysis can be toggled on/off in Settings (on by default)
+- Up to 50 pictures per document are analyzed. With Claude, OpenAI, or Gemini each one is a separate, billed Vision request
 
 | Provider | Vision model | Notes |
 |----------|--------------|-------|
-| **Ollama** | llava, llama3.2-vision | Runs locally; the app guides installation if missing |
+| **Ollama** | gemma4 (the default model), or a dedicated Vision model: llava, llama3.2-vision, bakllava, moondream | Runs locally. gemma4 is used when it is the model you selected; with any other model selected, an installed dedicated Vision model is used |
 | **Claude** | claude-sonnet-4 | API costs apply |
 | **OpenAI** | gpt-4o | API costs apply |
 | **Gemini** | your selected Gemini model (all multimodal) | Free tier available |
 
-> With Ollama, a separate Vision model (e.g. llava) is required. Install it under Settings → Model Management.
+> With Ollama, the default model (gemma4:e2b) reads images itself. If you selected a different local model (gemma3, qwen3.5, exaone3.5, …), either switch to gemma4:e2b or install a dedicated Vision model such as llava under Settings → Model Management; otherwise images are skipped and a notice says so. gemma3 and qwen3.5 are deliberately not used for images even though Ollama lists them as vision models — in our tests gemma3 invented what a chart was about, and qwen3.5 invented a value in one.
 
 ## Scanned PDF OCR
 
@@ -176,9 +179,12 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 | **Claude** | 90–98% | Recognizes table/formula structure; API costs apply |
 | **OpenAI (GPT-4o)** | 90–95% | Recognizes table/formula structure; API costs apply |
 | **Gemini** | 90–97% | Recognizes table/formula structure; free tier available |
+| **Ollama (gemma4:e2b, default)** | 97–99% on printed test pages¹ | Free, runs locally. Roughly 1–3 s per page on a desktop GPU, about 30 s per page on a desktop CPU alone |
 | **Ollama (llava)** | 60–75% | Free; suited to simple English PDFs |
 
 > Processing time and API cost grow with page count. For a 50-page scan: Claude ≈ $0.15–0.30, GPT-4o ≈ $0.25–0.50.
+
+> ¹ Measured for this project on five synthetic printed pages (Korean body text, small print, a lightly degraded page, English, a table), two runs each: 0.6–2.5% of Korean characters were misread and every number came out right. A misread swaps a word for a similar one, so the text is close but not exact. Real scans (skew, stains, handwriting) were not measured, and the other rows were not measured in the same test, so the rows are not directly comparable.
 
 ## Key Features
 
@@ -189,6 +195,8 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 - Automatic answer verification — Q&A answers are checked sentence-by-sentence against document embeddings and refined when grounding is weak
 - Word documents read the way the author wrote them — headings are recognized from the document's own styles (including the localized heading styles Korean Word uses), tables keep merged cells in their columns and are passed on as tables rather than run-on text, and the author's page and section breaks decide where a "page" ends
 - PowerPoint and HWPX (한글) keep their own structure too — PowerPoint is read slide-by-slide (each slide title becomes a heading, speaker notes are included), and HWPX tables preserve merged cells and column layout as real tables rather than run-on text. Known limits: text that lives only in a PowerPoint slide layout or master (not the slide itself) isn't read; EMF/WMF and TIFF images aren't analyzed by Vision (they're simply skipped; animated GIFs are analyzed by their first frame); HWPX footnotes, endnotes, headers, and footers are excluded from the extracted text; HWPX equations are passed to the AI as their original equation script (e.g. `[수식: {a} over {b}]`) rather than converted to typeset math
+- Hangul binary files (.hwp, HWP 5.x) are read like HWPX — body text, tables with merged cells, text boxes, page breaks, pictures, equations (as their original equation script), and outline headings, which split the document into chapters. Not opened: HWP 3.x and older (reported as unsupported rather than damaged), distribution documents (배포용 문서), and password-protected files. Equations, outline headings, and distribution documents have been verified with constructed test files only
+- No time spent on hidden "thinking" — gemma4 and qwen3.5 think before answering by default on Ollama, and the app never shows that text, so it is turned off for those two. On real documents, summaries went from 723 s to 408 s with gemma4:e2b and from 1,972 s to 695 s with qwen3.5:4b, and neither setting produced a number that was not in the source
 
 **Usability**
 - Real-time streaming — summaries appear as they are generated, with auto-scroll (pauses when you scroll manually)
@@ -200,7 +208,7 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 - Multi-document tabs — keep several documents open and switch between them; only the active document's heavy state stays in memory (instant restore on switch). Collection mode searches across the open documents in a single question, with source-attributed citations; save a set as a named collection and generate unified/comparison summaries across it
 - PDF outline navigation — PDF documents with a built-in table of contents get a collapsible outline sidebar in the viewer for one-click jump to any section
 - Viewer zoom — 50–300% via header buttons, `Ctrl`+wheel, or `Ctrl`+`=`/`-`/`0`; keeps your place while rescaling and remembers the level across restarts
-- Summary mind-map — a Text/Mind-map toggle renders the summary's heading hierarchy as a collapsible tree; each node carries its page citation as a `[p.N]` badge for one-click jump to the source page (keyboard- and screen-reader-friendly, no extra dependencies)
+- Summary mind-map — a Text/Mind-map toggle renders the summary's heading hierarchy as a collapsible tree (or its bold sub-headings, for short summaries that have no headings); each node carries its page citation as a `[p.N]` badge for one-click jump to the source page (keyboard- and screen-reader-friendly, no extra dependencies)
 - Mathematical notation — formulas are typeset in summaries, Q&A answers, and exported PDFs via the browser engine's built-in mathematical layout, so no webfonts are downloaded and screen readers read an equation's structure rather than its source. Currency amounts such as `$100` are never mistaken for mathematics
 - Dark mode, instant Korean/English switching — the UI language is auto-detected from your OS locale on first run, with a toggle on the setup screen; screen-reader and keyboard accessibility
 
@@ -213,14 +221,15 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 - Self-updating — new versions are detected on startup and installed with one click; downloads never start without consent, and in-progress work is saved before the app restarts
 
 **Quality assurance**
-- 2873 unit tests + Playwright E2E + CI quality gates, plus a 4-agent parallel QA round on every release
+- 3558 unit tests + Playwright E2E + CI quality gates, plus a 4-agent parallel QA round on every release
 - Build integrity — installer SHA-256 hashes + Sigstore attestation published automatically
 - Detailed improvement/fix history: [docs/HISTORY.md](docs/HISTORY.md) (Korean)
 
 ## System Requirements
 
 - **Windows 10 or later**, or **macOS 12 (Monterey) or later**
-- At least 4GB free disk space (default AI models, when using Ollama — about 9GB with the Korean-specialized model)
+- At least 5GB free disk space (default AI models, when using Ollama — about 10GB with the Korean-specialized model)
+- A GPU is not required, but without one local summaries and especially scanned-PDF OCR are much slower (OCR: about 30 s per page on a desktop CPU)
 - Internet connection (first-time setup and paid API use)
 - Document limits: max 100MB, max 500 pages (split larger documents)
 
@@ -230,16 +239,20 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 |---------|----------|
 | Ollama installation fails | Install manually from [ollama.com](https://ollama.com), or use the wizard's "Cancel and use another provider" button to switch to Claude/OpenAI/Gemini |
 | The Summarize button is greyed out | Ollama isn't running or has no installed model — use the **Open settings** link next to the button to fix it, or switch to a cloud provider |
-| Poor Korean summary quality | Install and select the Korean-specialized model (exaone3.5) under Settings → Model Management. It is an optional install during first-run setup and produces better Korean summaries than the base model (gemma3) |
-| Summarization is slow | Switch to a lighter model (e.g. phi3) or reduce the chunk size in Settings |
+| Poor Korean summary quality | If you installed before v1.13.0 you are probably still on gemma3 — install and select gemma4:e2b (the current default) under Settings → Model Management. On six real documents it wrote no made-up acronym expansions and no repeated lines, where gemma3 repeated 40. The Korean-specialized model (exaone3.5, an optional install) and the cloud providers are further options |
+| Summarization is slow | If you are still on gemma3 from an earlier install, switch to gemma4:e2b — it summarized the same six documents in less than half the time (408 s against 871 s). Otherwise switch to a lighter model (e.g. phi3) or reduce the chunk size in Settings |
 | The summary ends mid-sentence | The model hit its output limit. A note is appended at the end of the summary when that happens, so a cut-off summary is never saved as if it were complete. Reduce the chunk size in Settings, or use a model with a larger output budget |
 | Ollama summarization fails with an HTTP number | The real reason is now surfaced instead: a model that is configured but no longer installed (`ollama pull <model>`, or pick another under Settings → Model Management), or not enough memory to load it (choose a smaller model, or close other applications) |
-| Text extraction fails | Make sure "Scanned PDF OCR" is enabled in Settings; a Vision model (llava, Claude, GPT-4o, Gemini) is required |
-| OCR results are inaccurate | Ollama llava has low Korean accuracy; switching to Claude, OpenAI, or Gemini improves it significantly |
-| OCR takes too long | Use the "■ Cancel" button to stop; cloud providers offer faster throughput. If the Vision model stops responding altogether, the app gives up on its own rather than waiting out every remaining page |
+| Text extraction fails | Make sure "Scanned PDF OCR" is enabled in Settings; a Vision model (gemma4, llava, Claude, GPT-4o, Gemini) is required |
+| OCR results are inaccurate | With Ollama, use gemma4:e2b (the default) rather than a llava model — llava has low Korean accuracy. gemma4 still swaps the occasional word for a similar one, so for difficult scans switch to Claude, OpenAI, or Gemini |
+| OCR takes too long | Use the "■ Cancel" button to stop; cloud providers offer faster throughput. Local OCR without a GPU takes about 30 s per page. If the Vision model stops responding altogether, the app gives up on its own rather than waiting out every remaining page |
 | Document exceeds 500 pages | Split the document and upload again; the cap prevents resource exhaustion |
-| Image analysis doesn't work | With Ollama, a Vision model such as llava is required — install it in Settings |
+| Image analysis doesn't work | With Ollama, images are read by gemma4 when it is the selected model, or by an installed Vision model such as llava. With any other local model and no Vision model installed, the summary shows "Skipped image analysis and summarized text only" — switch the model to gemma4:e2b or install llava in Settings |
 | Image analysis reports a failure instead of skipping | A Vision request that comes back empty, or that a provider's safety filter blocked, is now reported rather than dropped silently — previously those images vanished from the summary while you were still billed for them. Try another Vision model, or turn off image analysis in Settings |
+| API usage on PDFs went up after updating to v1.13.0 | Earlier versions extracted no pictures from PDFs, so image analysis did nothing for them. It now works, and with Claude, OpenAI, or Gemini each picture is a billed Vision request (up to 50 per document). Scanned pages of up to 4 megapixels are also described as images, in addition to OCR. Turn off **Image Analysis** in Settings if you don't want this |
+| I updated but the app still uses gemma3 | That is intended: an existing install keeps its model and is not made to download the new default (4.6GB). To switch, install `gemma4:e2b` under Settings → Model Management and select it |
+| A model download fails | The error now includes the reason Ollama gave. gemma4 needs Ollama 0.30.9 or newer — if the reason says your Ollama is too old, update it from [ollama.com](https://ollama.com) and retry. Also check disk space (about 5GB for the default setup) and the network; a single model download is given up to 45 minutes |
+| The mind map is empty | The mind map is built from the summary's headings, or from its bold sub-headings when there are fewer than two headings. A summary written as a flat list has neither — summarize again, or use a model that structures its output (in our samples gemma4:e2b always did; gemma3 did about half the time) |
 | API key error | Verify the key format in Settings. Claude: `sk-ant-...`, OpenAI: `sk-...`, Gemini: `AIza...` |
 | Claude/OpenAI/Gemini unavailable | Save the API key first, then select the provider |
 | Settings shows "Cannot verify key" | The key file could not be read at that moment — usually antivirus or a search indexer holding it briefly. The key has not been lost; reopen Settings in a moment. This is deliberately distinct from "no key saved" so a locked file never looks like a missing key |
@@ -274,15 +287,16 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 |------|------------|
 | Framework | Electron 44 + React 19 |
 | Language | TypeScript (strict mode, incl. `noUncheckedIndexedAccess`) |
-| AI generation | Ollama (local) / Claude API / OpenAI API / Gemini API — via Main-process IPC |
+| AI generation | Ollama (local) / Claude API / OpenAI API / Gemini API — via Main-process IPC. Ollama models that think by default (gemma4, qwen3.5) are sent `think: false` |
 | AI embeddings (RAG) | Ollama /api/embed / OpenAI /v1/embeddings / Gemini batchEmbedContents — in-memory vector store |
 | PDF parsing | pdfjs-dist (position-based text extraction + image extraction, Korean-optimized) |
+| Other formats | In-house readers for DOCX · PPTX · HWPX (zip, via fflate) and HWP 5.x (compound-file container) — no third-party document parser |
 | State management | Zustand |
 | Styling | Tailwind CSS v4 + @tailwindcss/typography |
 | Markdown · math | react-markdown + remark-gfm; KaTeX in MathML-only output (no webfonts, no CSP relaxation) — shared by the on-screen renderer and PDF export |
 | Build | electron-vite + electron-builder (Windows NSIS — macOS DMG paused until notarization credentials are in place) |
 | Auto-update | electron-updater (GitHub Releases feed) — check on startup, download and install only on user consent, renderer flush before install |
-| Testing | Vitest, 2873 unit tests / 144 files (renderer·shared 1944 + main 929) + Playwright E2E (11 CI-deterministic tests) + `tsc --noEmit` type check + CI coverage gates (84/77/83/87) |
+| Testing | Vitest, 3558 unit tests / 159 files (renderer·shared 2536 + main 1022) + Playwright E2E (15 CI-deterministic tests) + `tsc --noEmit` type check + CI coverage gates (85/78/85/88) |
 | i18n | In-house (i18n.ts) — 400+ keys, useT() hook, template substitution |
 | API key security | Electron safeStorage (OS keychain encryption), decrypted only in the Main process |
 | Shared constants | `src/shared/constants.ts` — shared between Main/Renderer (prevents drift of MAX_PDF_SIZE etc.) |
@@ -319,6 +333,7 @@ src/
 ├── main/                 # Electron main process
 │   ├── index.ts          # App entry, IPC, settings/API key management
 │   ├── ai-service.ts     # AI API calls (streaming summary + Vision image analysis + OCR)
+│   ├── vision-model.ts   # Picks the Ollama model for image analysis / OCR
 │   ├── session-store.ts  # Session persistence (atomic writes, manifest, LRU cleanup)
 │   ├── updater.ts        # Auto-update (check / download / install on consent)
 │   └── ollama-manager.ts # Ollama install/start/model management
@@ -326,16 +341,17 @@ src/
 │   └── index.ts          # contextBridge API (ai, settings, apiKey, ollama, file)
 └── renderer/             # React UI
     ├── App.tsx            # Root component, summarization logic
-    ├── components/        # UI components (17)
+    ├── components/        # UI components (21)
     ├── lib/
     │   ├── ai-client.ts       # AI client (requests summaries/Q&A from Main via IPC)
     │   ├── pdf-parser.ts      # PDF text + image extraction, chapter detection, OCR fallback
+    │   ├── extract/           # Word · PowerPoint · HWPX · HWP readers (zip / compound-file containers)
     │   ├── chunker.ts         # Text chunking (auto-detects Korean ratio)
     │   ├── i18n.ts             # Translations (400+ keys, t() function, useT() hook)
     │   ├── use-qa.ts          # Q&A chat hook (RAG semantic search + keyword fallback, history)
     │   ├── vector-store.ts    # In-memory vector store (cosine similarity, dimension checks)
     │   ├── store.ts           # Zustand state (summary + Q&A + RAG index)
-    │   └── __tests__/         # Unit tests (2873, 144 files)
+    │   └── __tests__/         # Unit tests (3558, 159 files)
     └── types/
         └── index.ts       # Type definitions + provider model constants
 ```
@@ -382,7 +398,7 @@ PDF file
 │    │   └── Position-based (x,y,fontSize) spacing     │
 │    │       → handles per-character Korean splits     │
 │    ├── Per-page image extraction (paintImageXObject) │
-│    │   └── RGB/RGBA/Grayscale → JPEG base64          │
+│    │   └── pdfjs bitmap, on white → JPEG base64      │
 │    │       → resized to 1024px max, >4M pixels skip  │
 │    └── Automatic chapter detection                   │
 │        └── "제1장", "Chapter 1", "1장" patterns       │
@@ -516,7 +532,7 @@ The threat model and mitigations currently in place. For the detailed per-versio
 | API key protection | `safeStorage` (OS keychain) encryption, decrypted only in Main, never sent to the renderer, prototype-pollution hardened (`Object.create(null)` + provider whitelist) |
 | SSRF | Ollama URLs restricted to localhost (`isLocalhostHost`, incl. IPv6 `[::1]` normalization); handlers like `ai:check-available` use the canonical URL from the settings store instead of renderer-supplied URLs, closing the port-probe oracle |
 | IPC input validation | Type/range/length validation in every IPC handler; shared constants module (`src/shared/constants.ts`) prevents main/renderer drift |
-| File access | Main accepts only the supported extensions (`.pdf`/`.docx`/`.pptx`/`.hwpx`), rejects UNC (network) paths on drop and recent-file reopen, rejects symlinks (`lstat`) and non-regular files, and caps size at 100MB. The renderer then sniffs the content instead of trusting the extension: `%PDF-` magic → PDF pipeline; a zip container (`PK\x03\x04`) → per-format sniff of the package parts (DOCX/PPTX/HWPX); password-protected OOXML (a CFB container) and encrypted HWPX are rejected. Zip-bomb caps: entry count and total inflated bytes (300MB), checked before inflating. Session directories are keyed by content hash (`/^[a-f0-9]{64}$/` whitelist), blocking path traversal |
+| File access | Main accepts only the supported extensions (`.pdf`/`.docx`/`.pptx`/`.hwpx`/`.hwp`), rejects UNC (network) paths on drop and recent-file reopen, rejects symlinks (`lstat`) and non-regular files, and caps size at 100MB. The renderer then sniffs the content instead of trusting the extension: `%PDF-` magic → PDF pipeline; a zip container (`PK\x03\x04`) → per-format sniff of the package parts (DOCX/PPTX/HWPX); a compound-file (CFB) container → HWP, only if it carries the HWP 5.x file header. Rejected: password-protected or distribution (DRM) HWP, password-protected OOXML (also a CFB container), and encrypted HWPX. Decompression caps: zip entry count and total inflated bytes (300MB), checked before inflating; HWP streams inflate against the same 300MB budget, with caps on directory entries and nesting depth. Session directories are keyed by content hash (`/^[a-f0-9]{64}$/` whitelist), blocking path traversal |
 | Navigation/permissions | `will-navigate` + `will-redirect` blocked (only the packaged renderer URL allowed), permission requests/checks denied by default (`clipboard-sanitized-write` excepted), DevTools disabled in production, external URLs matched against an exact-hostname whitelist |
 | Markdown/XSS | URL scheme allowlist (`https/http/mailto/#`), `javascript:`/`data:` etc. blocked, control characters and bidi overrides blocked, external images blocked |
 | PDF export | Summary HTML rendered through the same Markdown sanitization (no raw HTML/scripts, scheme allowlist) and printed in a locked offscreen window (Node disabled, sandbox, JavaScript disabled) |
@@ -530,9 +546,9 @@ The threat model and mitigations currently in place. For the detailed per-versio
 
 ## Quality Assurance
 
-- **2873 unit tests / 144 files** — renderer·shared 1944 + main 929. The main process is behavior-tested through an electron mocking harness covering IPC handlers, OllamaManager, the API key store, ai-service, and cross-session search; the renderer/preload layer (all 21 components, the app shell itself, and core libraries such as use-summarize/use-session/pdf-parser/safe-markdown and the preload bridge) is behavior-tested via happy-dom
-- **Playwright E2E** — 11 CI-deterministic tests driving the real Electron build (cold-start wizard, PDF parse, opening a Word document through to a citation jump, zoom and closing the source panel, session/settings persistence across restart, upload-error paths, and the browser engine's mathematical layout that formula rendering depends on), all AI-independent; multi-tab restore and summarize/Q&A/collection flows are covered by local-only Ollama specs
-- **CI gates** — `tsc --noEmit` (strict, incl. a separate e2e type-check project), enforced coverage thresholds (84/77/83/87), lockfile version sync check, tag ↔ `package.json` version match, two blocking `npm audit` gates (the whole production tree, plus a lockfile-closure check that covers the transitive dependencies of everything actually shipped), a build-time check that the math chunk never leaks into the eager bundle, Node 22/24 matrix plus a Windows unit-test leg
+- **3558 unit tests / 159 files** — renderer·shared 2536 + main 1022. The main process is behavior-tested through an electron mocking harness covering IPC handlers, OllamaManager, the API key store, ai-service, and cross-session search; the renderer/preload layer (all 21 components, the app shell itself, and core libraries such as use-summarize/use-session/pdf-parser/safe-markdown and the preload bridge) is behavior-tested via happy-dom
+- **Playwright E2E** — 15 CI-deterministic tests driving the real Electron build (cold-start wizard, PDF parse, picture extraction from PDFs by the real PDF engine, opening a Word document through to a citation jump, opening PowerPoint · HWPX · HWP documents, zoom and closing the source panel, session/settings persistence across restart, upload-error paths, and the browser engine's mathematical layout that formula rendering depends on), all AI-independent; multi-tab restore and summarize/Q&A/collection flows are covered by local-only Ollama specs
+- **CI gates** — `tsc --noEmit` (strict, incl. a separate e2e type-check project), enforced coverage thresholds (85/78/85/88), lockfile version sync check, tag ↔ `package.json` version match, two blocking `npm audit` gates (the whole production tree, plus a lockfile-closure check that covers the transitive dependencies of everything actually shipped), a build-time check that the math chunk never leaks into the eager bundle, Node 22/24 matrix plus a Windows unit-test leg
 - **Packaged-app gate (release only)** — the release workflow launches the actual packaged binary before uploading any asset, and verifies that the renderer boots and parses a real PDF **from inside the asar alone**, plus an asar size ceiling. Every other E2E spec runs the source tree's `out/`, where the repo's `node_modules` is still visible — so none of them can catch a packaging regression
 - **4-agent parallel QA** — a full-codebase QA round on every release, each agent taking a different axis (recent code, concurrency, persistence, packaging/CI, …). Zero blocking findings for 50+ consecutive rounds; what the rounds actually surface now is the expensive-but-quiet class — data that disappears without an error, and answers that look correct but aren't. Two examples fixed in v0.31.42: on documents whose first pages are a table of contents, those contents lines consumed the chapter numbers and every real chapter after them was suppressed — chapter summaries lost all but one; and opening a document while Ollama was not running deleted its stored search index, so reopening meant re-embedding the whole file. The rounds are also, by design, where regressions introduced by earlier fixes surface: of the findings in that round, five traced back to fixes shipped in the two rounds before it — which is why each fix now lands with a test that reproduces the defect first
 - Detailed improvement/fix history: [docs/HISTORY.md](docs/HISTORY.md) (Korean)
