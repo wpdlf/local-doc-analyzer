@@ -1042,3 +1042,97 @@ describe('formatUnitName / formatUnitRange', () => {
     expect(formatUnitRange(2, 4, 'slide')).toBe('slides 2-4');
   });
 });
+
+/**
+ * 닫는 대괄호 자리에 닫는 소괄호가 온 인용 — `…구현한다[p.34).`
+ *
+ * 실측(2026-11-30, gemma4:e2b · thinking 끔 · 실문서의 통합 요약): 문장 끝 인용이 이 꼴로 미끄러지고,
+ * 한 번 미끄러지면 그 뒤 줄들이 같은 꼴을 따라 한다(한 요약에 3~7개). CITATION_REGEX 는 `]` 로 닫힌 것만
+ * 알기 때문에 그대로 두면 평문 `[p.34).` 가 화면에 남고 버튼이 되지 않는다.
+ * 모든 인용 프리미티브가 첫 줄에서 expandMultiPageCitations 를 거치므로 거기서 바로잡는다.
+ */
+describe('소괄호로 잘못 닫힌 인용을 바로잡는다', () => {
+  it('문장 끝의 `[p.34).`', () => {
+    expect(expandMultiPageCitations('OS 간 파일 공유를 구현한다[p.34).')).toBe('OS 간 파일 공유를 구현한다[p.34].');
+  });
+
+  it('여러 쪽 · 범위도 — 바로잡은 뒤 단일 토큰들로 풀린다', () => {
+    expect(expandMultiPageCitations('규칙을 생성한다[p.19, p.20).')).toBe('규칙을 생성한다[p.19][p.20].');
+    expect(expandMultiPageCitations('제공된다[p.87-89).')).toBe('제공된다[p.87][p.89].');
+    expect(expandMultiPageCitations('[p.7, p.9, p.10, 11)')).toBe('[p.7][p.9][p.10][p.11]');
+  });
+
+  it('앞에 짝이 맞는 소괄호가 있어도 바로잡는다 — 실물이 이 꼴이다', () => {
+    expect(expandMultiPageCitations('NFS(Linux)와 CIFS(Windows)를 사용한다[p.34).')).toBe('NFS(Linux)와 CIFS(Windows)를 사용한다[p.34].');
+  });
+
+  it('앞 **줄**에서 연 소괄호는 상관없다 — 판정은 같은 줄 안에서만', () => {
+    expect(expandMultiPageCitations('(메모\n구현한다[p.34).')).toBe('(메모\n구현한다[p.34].');
+  });
+
+  it('대문자 `P.` 도', () => {
+    expect(expandMultiPageCitations('구현한다[P.34).')).toBe('구현한다[P.34].');
+  });
+
+  it('인용 프리미티브 전부가 바로잡힌 인용으로 읽는다', () => {
+    const cites = parseCitations('구현한다[p.34). 그리고 설정한다[p.42).').filter((s) => s.type === 'citation');
+    expect(cites.map((c) => (c as { page: number }).page)).toEqual([34, 42]);
+    expect(stripCitations('구현한다[p.34).')).toBe('구현한다.');
+  });
+
+  describe('인용이 아닐 수 있는 모양은 건드리지 않는다', () => {
+    it.each([
+      // 닫는 소괄호가 **앞에서 연 소괄호의 짝**일 수 있다 — `]` 가 빠진 것인지 알 수 없다
+      '(자세한 내용은 [p.34)',
+      '설정한다(예: 포트 [p.5) 참조',
+      // 쪽 표기뿐이 아니다
+      '[Beta.pdf p.3)',
+      '[see p.3)',
+      '[p.3 참고)',
+      // 쪽 표기가 없다
+      '[1, 2)',
+      '[a, b)',
+      // 줄을 넘는다
+      '[p.3\n)',
+      // 소괄호 뒤에 대괄호가 이미 있다 — 고치면 `[p.34]]` 로 대괄호가 하나 남는다
+      '구현한다[p.34)].',
+    ])('%s', (text) => {
+      expect(expandMultiPageCitations(text)).toBe(text);
+    });
+
+    it('제대로 닫힌 인용 뒤의 소괄호는 그대로', () => {
+      expect(expandMultiPageCitations('(근거: [p.34])')).toBe('(근거: [p.34])');
+      expect(expandMultiPageCitations('f(x)[p.3]')).toBe('f(x)[p.3]');
+    });
+  });
+
+  it('멱등 — 한 번 더 돌려도 같다', () => {
+    const once = expandMultiPageCitations('가[p.34). 나[p.2, p.27).');
+    expect(expandMultiPageCitations(once)).toBe(once);
+  });
+
+  it('대괄호가 없는 글은 그대로 (빠른 길)', () => {
+    expect(expandMultiPageCitations('함수 f(x) 의 값 p.3)')).toBe('함수 f(x) 의 값 p.3)');
+  });
+
+  describe('시간', () => {
+    const fast = (fn: () => void) => {
+      const t0 = Date.now();
+      fn();
+      expect(Date.now() - t0).toBeLessThan(2000);
+    };
+
+    it('한 줄에 깨진 인용 다수', () => {
+      fast(() => expandMultiPageCitations('가[p.1). '.repeat(40000)));
+    });
+
+    it('여는 소괄호 다수 + 깨진 인용 다수 — 줄 머리까지 매번 되짚지 않는다', () => {
+      fast(() => expandMultiPageCitations(('(' + '가[p.1). ').repeat(40000)));
+    });
+
+    it('닫히지 않는 후보 다수', () => {
+      fast(() => expandMultiPageCitations('[p.1, '.repeat(60000)));
+      fast(() => expandMultiPageCitations('[p.' + ' '.repeat(100000) + '1)'));
+    });
+  });
+});
