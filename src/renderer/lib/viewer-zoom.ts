@@ -161,3 +161,16 @@ export function scrollTopForAnchor(anchor: ScrollAnchor, slots: readonly SlotRec
   const target = slot.top + anchor.fraction * slot.height - viewportHeight / 2;
   return Math.max(0, target);
 }
+
+/**
+ * 인용 점프가 **실제로 닿을** scrollTop.
+ *
+ * 대상 슬롯의 top(내용 좌표)이 목표지만, 문서 끝에서는 스크롤이 거기까지 가지 못해 최대 스크롤
+ * 위치에 눌린다. 뷰어는 점프한 뒤 이 값이 바뀔 때마다 스크롤을 다시 건다 — 값이 바뀌는 경우는 둘이다:
+ *  - 대상보다 **위쪽** 쪽이 그려져 자라 대상이 아래로 밀린다(slotTop 이 커진다)
+ *  - 대상보다 **아래쪽** 쪽이 그려져 문서가 길어져, 막혀 있던 스크롤이 대상까지 닿게 된다
+ * 문서가 뷰포트보다 짧으면 스크롤할 것이 없으므로 0.
+ */
+export function jumpScrollGoal(slotTop: number, scrollHeight: number, viewportHeight: number): number {
+  return Math.max(0, Math.min(slotTop, scrollHeight - viewportHeight));
+}

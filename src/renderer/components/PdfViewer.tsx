@@ -10,7 +10,7 @@ import { extractOutline, type OutlineNode } from '../lib/pdf-outline';
 import {
   ZOOM_MAX, ZOOM_STEP_BUTTON,
   composeRenderScale, findScrollAnchor, scrollTopForAnchor,
-  maxUsableZoom, scrollLeftForRatio,
+  maxUsableZoom, scrollLeftForRatio, jumpScrollGoal,
 } from '../lib/viewer-zoom';
 import { useZoomControls } from '../lib/use-zoom-controls';
 import { ViewerCloseButton } from './ViewerCloseButton';
@@ -24,6 +24,13 @@ const ZOOM_RENDER_DEBOUNCE_MS = 150;
 
 /** 아직 그려지지 않은 슬롯의 placeholder 높이(min-h-[200px] 와 같은 값). */
 const PLACEHOLDER_SLOT_HEIGHT = 200;
+
+/**
+ * 인용 점프 뒤 "대상 쪽에 계속 맞추기" 를 그만두게 하는 입력 — 사용자가 뷰어를 직접 움직였다는 뜻이다.
+ * `scroll` 이벤트는 쓰지 않는다: 우리가 건 스크롤과 사용자의 스크롤을 구분하지 못한다.
+ * 휠 · 터치 · 스크롤바 끌기(pointerdown) · 포커스가 뷰어 안일 때의 키(화살표 · PageDown 등)를 잡는다.
+ */
+const JUMP_HOLD_RELEASE_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
 
 // pdfjs-dist 는 지연 로딩(성능): 정적 import 를 제거해 콜드스타트 eager 번들에서 제외하고,
 // 문서 로드 시 pdf-parser 의 loadPdfjs() 로 동적 로드한다(워커 설정 단일 출처). 로더가 워커를
@@ -116,6 +123,8 @@ export function PdfViewer({ pdfBytes, targetPage, jumpNonce = 0, onClose }: PdfV
   // R30 (v0.18.17): targetPage 폴링 / 외부 트리거에서 명시적으로 페이지 렌더를 enqueue
   // 할 수 있도록 ref 로 노출. effect 가 재실행될 때마다 새 enqueue 로 덮어씌워짐.
   const enqueueRenderRef = useRef<((pageNum: number, priority?: boolean) => void) | null>(null);
+  // 진행 중인 점프 유지를 놓는 함수(effect 3 이 채운다) — 유지가 없으면 null.
+  const jumpHoldReleaseRef = useRef<(() => void) | null>(null);
   // DR-01 리사이즈 재렌더: container 너비가 실제로 변할 때마다 증가 → 렌더 effect 재실행
   const [renderVersion, setRenderVersion] = useState(0);
   // 목차(아웃라인) — 로드된 doc 에서 pdfjs getOutline 으로 마운트 시 1회 추출. 영속화 안 함.
@@ -572,22 +581,83 @@ export function PdfViewer({ pdfBytes, targetPage, jumpNonce = 0, onClose }: PdfV
   // Ctrl+휠·Ctrl+(=|+|-|0) 배율 배선: useZoomControls(containerRef, maxZoom) 가 위에서 이미
   // 등록했다(Task13 fix1 — DocTextViewer 와 공유).
 
+  // 배율이 바뀌면 점프 유지(effect 3)를 놓는다. 배율 변경에는 "보던 지점(뷰포트 중앙)을 지킨다" 는
+  // 자기 규칙이 있는데(렌더 effect 의 anchor), 점프 유지가 살아 있으면 재렌더로 쪽 목록 크기가
+  // 바뀔 때마다 대상 쪽 맨 위로 끌어다 놓아 그 규칙과 싸운다. 툴바 버튼 · 창 수준 Ctrl+키는
+  // 스크롤 영역의 입력 이벤트로 잡히지 않으므로 여기서 따로 놓는다(effect 3 보다 **앞에** 둔다 —
+  // 같은 커밋에서 새 점프가 시작되면 그 유지까지 놓아 버리지 않도록).
+  useEffect(() => { jumpHoldReleaseRef.current?.(); }, [zoom]);
+
   // 3. targetPage 변경 시 해당 페이지로 scrollIntoView
   //    해당 페이지가 아직 렌더 안됐으면 폴링으로 대기 (최대 3초)
   useEffect(() => {
     if (loadState !== 'loaded' || !totalPages) return;
     if (targetPage < 1 || targetPage > totalPages) return;
 
-    const scrollToPage = () => {
+    // ─── 점프 유지 ───
+    // 스크롤은 한 번 걸고 끝이 아니다. 렌더는 한 쪽씩 직렬이고 순서는 "이미 큐 맨 앞에 있던 쪽 →
+    // 인용 대상 → 나머지" 라서, 대상이 그려진 순간 그 **위쪽** 쪽은 아직 200px placeholder 일 수
+    // 있다. 그때 잡은 스크롤 목표는 위쪽 쪽이 그려져 자라는 순간 낡는다 — 뷰어 머리말은 "3 / 5"
+    // 인데 화면은 2쪽 끝에 서 있었다(v1.13.0 실측: 5쪽 문서 · 3쪽 인용에서 요약 직후 6회 중 3회,
+    // CPU 를 2배 늦추면 5회 중 4회, 6배면 5회 전부. 어긋남은 매번 한 쪽이 자란 만큼인 623px).
+    // 먼 쪽일수록 심하다: 스크롤이 출발하는 동안 처음 화면에 걸쳐 있던 쪽들이 차례로 그려진다
+    // (24쪽 문서 · 20쪽 인용: 6회 중 6회, 매번 여섯 쪽 분량인 3,738px 앞에서 멈췄다).
+    //
+    // 그래서 사용자가 직접 움직이기 전까지는 쪽 목록의 크기가 바뀔 때마다 스크롤이 닿을 자리를 다시
+    // 재고, 자리가 실제로 바뀐 때에만 다시 건다.
+    //
+    // 처음은 smooth, **바로잡을 때는 instant** 다. 바로잡을 때도 smooth 로 걸면 그때마다 스크롤이
+    // 처음부터 다시 시작하는데, 먼 쪽으로 가는 동안에는 지나가는 쪽이 계속 그려지며 대상을 밀어내
+    // 거듭 다시 걸린다(실측: 같은 24쪽 문서에서 17번 걸려 도착까지 5.2초, 가는 길에 24쪽 중
+    // 21쪽을 그렸다. instant 로는 0.6~0.9초). 한 번 어긋난 것을 알았으면 곧장 대상으로 간다.
+    let goal: number | null = null;
+    let release: (() => void) | null = null;
+    const align = () => {
       const wrapper = pageRefs.current[targetPage - 1];
-      if (wrapper) {
-        wrapper.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+      const container = containerRef.current;
+      if (!wrapper || !container) return;
+      // 컨테이너 기준 좌표(rect) + scrollTop = 내용 좌표. offsetTop 은 body 기준이라 쓰지 않는다(QA33 H3).
+      const top = wrapper.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+      // 문서 끝에서는 대상까지 닿지 못한다 — 아래쪽 쪽이 그려져 닿을 수 있게 되는 것도 "자리가 바뀐" 것이다.
+      const next = jumpScrollGoal(top, container.scrollHeight, container.clientHeight);
+      if (goal !== null && Math.abs(next - goal) < 1) return;
+      const behavior: ScrollBehavior = goal === null ? 'smooth' : 'instant';
+      goal = next;
+      wrapper.scrollIntoView({ behavior, block: 'start' });
+    };
+    const hold = () => {
+      const container = containerRef.current;
+      const list = pageRefs.current[targetPage - 1]?.parentElement;
+      if (release || !container || !list || typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(align);
+      observer.observe(list);
+      // 유지하는 동안에는 스크롤 위치를 뷰어만 정한다 — 브라우저의 스크롤 앵커링을 끈다.
+      // 앵커링은 내용의 크기가 바뀌면 "보던 것" 이 제자리에 있도록 scrollTop 을 스스로 옮기는데, 대상 쪽
+      // **자신이** 자랄 때 그 기준이 대상 아래쪽 쪽으로 잡히면 화면이 한 쪽 밀린다. 대상의 위치는 그대로라
+      // 위의 "자리가 바뀌었는가" 로는 잡히지 않는다. 점프한 뒤 뷰어 폭이 바뀌어 모든 쪽이 placeholder 로
+      // 돌아갔다가 다시 그려질 때 드러났다(실측, 배율 150%: 2쪽으로 점프한 뒤 창 폭을 줄이면 3 · 4 · 1 · 2쪽
+      // 순으로 다시 그려지며 4회 중 4회 3쪽 맨 위에 섰다. 패널 폭을 바꾼 여섯 경우도 전부 어긋났다).
+      // 놓을 때 되돌린다: 사용자가 읽는 동안 위쪽 쪽이 그려져도 화면이 튀지 않는 것은 앵커링 덕이다.
+      container.style.overflowAnchor = 'none';
+      const stop = () => release?.();
+      for (const type of JUMP_HOLD_RELEASE_EVENTS) container.addEventListener(type, stop, { passive: true });
+      release = () => {
+        observer.disconnect();
+        container.style.overflowAnchor = '';
+        for (const type of JUMP_HOLD_RELEASE_EVENTS) container.removeEventListener(type, stop);
+        release = null;
+        jumpHoldReleaseRef.current = null;
+      };
+      jumpHoldReleaseRef.current = release;
+    };
+    const scrollToPage = () => {
+      align();
+      hold();
     };
 
     if (renderedPagesRef.current.has(targetPage)) {
       scrollToPage();
-      return;
+      return () => release?.();
     }
     // R30 (v0.18.17): target wrapper 가 IO viewport 범위 밖이면 IO 가 발화하지 않아
     // 폴링이 maxAttempts 까지 헛돌고 placeholder 200px 기준 부정확한 scrollIntoView 로
@@ -614,7 +684,10 @@ export function PdfViewer({ pdfBytes, targetPage, jumpNonce = 0, onClose }: PdfV
         useAppStore.getState().setNotice({ message: tRef.current('pdfviewer.jumpTimeout') });
       }
     }, 100);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      release?.();
+    };
     // jumpNonce: 동일 targetPage 재지정 시에도 effect 재실행해 재스크롤 (M1).
   }, [targetPage, jumpNonce, loadState, totalPages]);
 

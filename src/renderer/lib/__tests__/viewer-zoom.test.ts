@@ -16,6 +16,7 @@ import {
   scrollTopForAnchor,
   maxUsableZoom,
   scrollLeftForRatio,
+  jumpScrollGoal,
   MAX_CANVAS_PIXELS,
 } from '../viewer-zoom';
 
@@ -212,5 +213,25 @@ describe('findScrollAnchor — 높이 0 슬롯', () => {
     expect(a).toEqual({ index: 0, fraction: 0 });
     expect(Number.isNaN(a.fraction)).toBe(false);
     expect(scrollTopForAnchor(a, [{ top: 0, height: 0 }], 0)).toBe(0);
+  });
+});
+
+// 인용 점프가 실제로 닿을 scrollTop. 대상의 자리가 그대로여도 문서가 길어지면 닿는 곳이 달라진다 —
+// 뷰어는 이 값이 바뀐 때에만 스크롤을 다시 건다(PdfViewer-jump.test 가 배선을 본다).
+describe('jumpScrollGoal', () => {
+  it('닿을 수 있으면 대상 슬롯의 top 그대로', () => {
+    // 문서 2448 · 뷰포트 900 → 최대 스크롤 1548 ≥ 1476
+    expect(jumpScrollGoal(1476, 2448, 900)).toBe(1476);
+  });
+
+  it('문서 끝에 막히면 최대 스크롤 위치', () => {
+    // 문서 2168 · 뷰포트 900 → 최대 스크롤 1268 < 1476
+    expect(jumpScrollGoal(1476, 2168, 900)).toBe(1268);
+  });
+
+  it('문서가 뷰포트보다 짧으면 스크롤할 것이 없다 — 0', () => {
+    expect(jumpScrollGoal(212, 624, 900)).toBe(0);
+    // 레이아웃이 없는 환경(happy-dom: 전부 0)에서도 음수 · NaN 이 아니다
+    expect(jumpScrollGoal(0, 0, 0)).toBe(0);
   });
 });
