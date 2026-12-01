@@ -322,3 +322,255 @@ describe('헤딩이 없는 요약 — 굵은 소제목 구조로 대신 그린�
     expect(t).toHaveLength(800);
   });
 });
+
+// 2026-12: gemma4:e2b 의 **영어** 요약은 굵은 글씨도 `##` 도 쓰지 않는다 — 구획은 `Key concepts:` 같은 맨 글씨 줄이고
+// (긴 문서의 통합 요약에서는 쌍점도 없다), 주제는 `Active member: …` 처럼 쌍점으로 끊은 목록 항목이다.
+// 헤딩과 굵은 구조만 읽던 파서에서는 마인드맵이 비기 일쑤였다(실앱 파이프라인 표본 12건: 7건이 노드 0 · 긴 문서 2건은
+// 앱이 넣은 제목 하나 · 3건은 구획 이름이 빠진 라벨 7개).
+// 꾸밈 없는 줄은 굵은 것이 없을 때만 읽는다 — 굵은 구획을 쓰는 요약의 트리는 종전과 같다.
+describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 구획 이름과 라벨로 그린다', () => {
+  const titles = (nodes: ReturnType<typeof parseSummaryToTree>): string[] => nodes.map((n) => n.title);
+  const md = (...lines: string[]): string => lines.join('\n');
+
+  it('쌍점으로 끝나고 바로 뒤에 목록이 오는 줄이 최상위 노드가 된다', () => {
+    const t = parseSummaryToTree(md(
+      'Key concepts:',
+      '*   Active member: A member who borrowed a title in the last year[p.2].',
+      '*   Digital loan: One checkout of an e-book[p.1].',
+      '',
+      'Key points:',
+      '*   Loans grew by a fifth[p.1].',
+      '*   Waiting times remain the main complaint[p.4].',
+    ));
+    expect(titles(t)).toEqual(['Key concepts', 'Key points']);
+    expect(t.map((n) => n.page)).toEqual([null, 1]);
+  });
+
+  it('쌍점으로 끊은 목록 항목의 앞부분은 그 구획의 하위 노드다', () => {
+    const t = parseSummaryToTree(md(
+      'Key concepts:',
+      '*   Active member: A member who borrowed a title in the last year[p.2].',
+      '*   Digital loan: One checkout of an e-book[p.1].',
+    ));
+    expect(titles(t[0]!.children)).toEqual(['Active member', 'Digital loan']);
+    expect(t[0]!.children.map((c) => c.page)).toEqual([2, 1]);
+  });
+
+  it('본문 없이 쌍점으로 끝난 항목은 그 아래 들여쓴 항목들의 상위다', () => {
+    const t = parseSummaryToTree(md(
+      'Main content:',
+      '*   Key scopes:',
+      '    *   `read`: Allows looking up shipments [p.1].',
+      '    *   `write`: Allows creating shipments [p.1].',
+      '*   Rate limits: 120 requests per minute [p.3].',
+    ));
+    const main = t[0]!;
+    expect(titles(main.children)).toEqual(['Key scopes', 'Rate limits']);
+    expect(titles(main.children[0]!.children)).toEqual(['read', 'write']);
+    expect(main.children[1]!.page).toBe(3);
+  });
+
+  // 긴 문서의 통합 요약: 앱이 넣은 `## Integrated Summary` 하나 아래에 쌍점조차 없는 구획 이름이 온다.
+  it('쌍점이 없어도 문장이 아닌 짧은 줄 바로 뒤에 목록이 오면 구획이다 — 제목 헤딩 하나 아래에 붙는다', () => {
+    const t = parseSummaryToTree(md(
+      'Key concepts:', '*   Part term: From a part summary[p.1].', '', '---', '',
+      '## Integrated Summary', '',
+      'Key concepts',
+      '*   Network trend: Visits rose across the network[p.3].',
+      '',
+      'Main content',
+      '*   Two branches extended their hours[p.5].',
+      '*   One branch closed for repairs[p.9].',
+    ));
+    expect(titles(t)).toEqual(['Integrated Summary']);
+    expect(titles(t[0]!.children)).toEqual(['Key concepts', 'Main content']);
+    expect(titles(t[0]!.children[0]!.children)).toEqual(['Network trend']);
+    expect(t[0]!.children[1]).toMatchObject({ page: 5, children: [] });
+    expect(JSON.stringify(t)).not.toContain('Part term');
+  });
+
+  // 표본(영어 12건 중 1건): `Main content` 아래를 목록이 아니라 줄글로 썼다. 목록만 찾으면 요약의 몸통이 지도에서 빠진다.
+  it('문단의 첫 줄인 짧은 이름 바로 아래에 긴 본문이 붙어 있으면 구획이다 — 목록 없이 줄글로 쓴 구획', () => {
+    const t = parseSummaryToTree(md(
+      'Key concepts',
+      '*   Active member: A member who borrowed a title in the last year[p.2].',
+      '',
+      'Main content',
+      '2026 was the first full year in which the library promoted its digital collection as a service[p.3]. Loans rose by a fifth.',
+      '',
+      'Usage by quarter shows that the number of active digital members grew from 6,200 to 8,400 by the end of the year[p.4].',
+      '',
+      'Key points',
+      '*   Waiting times remain the main complaint[p.5].',
+    ));
+    expect(titles(t)).toEqual(['Key concepts', 'Main content', 'Key points']);
+    expect(t[1]).toMatchObject({ page: 3, children: [] });
+  });
+
+  it('전각 쌍점도 같은 규칙이다 — 뒤에 공백이 없어도 된다', () => {
+    const t = parseSummaryToTree(md('主な内容：', '- 貸出期間：14日から21日に延びる[p.5]。', '- 予算：18万2千ドル[p.5]。'));
+    expect(titles(t)).toEqual(['主な内容']);
+    expect(titles(t[0]!.children)).toEqual(['貸出期間', '予算']);
+  });
+
+  it('라벨에 딸린 인용과 강조 표시는 지우고, 그 인용은 쪽으로 읽는다', () => {
+    const t = parseSummaryToTree(md('Main content [p.7]:', '*   `rate_limit` setting [p.8]: The value is 120.'));
+    expect(t[0]).toMatchObject({ title: 'Main content', page: 7 });
+    expect(t[0]!.children[0]).toMatchObject({ title: 'rate_limit setting', page: 8 });
+  });
+
+  describe('구획이 아닌 줄', () => {
+    it.each([
+      ['뒤에 목록이 아닌 문장이 오는 쌍점 줄', ['Formulas:', 'No formulas were present in the document.']],
+      ['목록이 뒤따르지 않는 머리말', ['Here is the summary of the document:', '', 'Details follow in the text view.']],
+      ['빈 줄을 사이에 두고 긴 문단이 오는 짧은 줄', ['Here is the summary of the document:', '', 'The library promoted its digital collection as a service in its own right during 2026[p.1].']],
+      ['짧은 줄끼리 이어진 문단(줄바꿈한 줄글)', ['The library promoted its digital collection', 'as a service in its own right during 2026', 'and loans rose by a fifth[p.1].']],
+      ['문단 첫 줄이 아닌 짧은 줄', ['The library promoted its digital collection as a service in its own right during 2026', 'and loans rose', 'by a fifth, which the report attributes to the new mobile application and the challenge[p.1].']],
+      ['마침표로 끝나는 문장', ['The library grew in every quarter of 2026.', '*   Loans rose[p.1].']],
+      ['물음표로 끝나는 문장', ['What changed in 2026?', '*   Loans rose[p.1].']],
+      ['60자를 넘는 줄', ['Specific branch data examples that illustrate the collected information:', '*   Loans rose[p.1].']],
+      ['표의 행', ['| Term | Meaning |', '*   Loans rose[p.1].']],
+      ['인용문', ['> Note:', '*   Loans rose[p.1].']],
+      ['4칸 이상 들여쓴 줄', ['    Notes:', '*   Loans rose[p.1].']],
+      ['글자가 없는 줄', ['---', '*   Loans rose[p.1].']],
+      ['인용만 있는 줄', ['[p.3]', '*   Loans rose[p.1].']],
+      ['굵은 글씨가 섞인 줄', ['**Note** these values may change:', '*   Loans rose[p.1].']],
+    ])('%s', (_name, lines) => {
+      expect(parseSummaryToTree(md(...lines))).toEqual([]);
+    });
+
+    it('닫힌 코드펜스 안의 줄', () => {
+      const t = parseSummaryToTree(md('Real section:', '*   Item[p.1].', '', '```', 'Fake section:', '*   Fake label: x', '```'));
+      expect(titles(t)).toEqual(['Real section']);
+      expect(t[0]!.children).toEqual([]);
+    });
+  });
+
+  describe('라벨이 아닌 항목', () => {
+    it.each([
+      ['쌍점 뒤가 공백이 아닌 것(시각)', '*   The branch opens at 10:30 on weekdays[p.1].'],
+      ['쌍점 뒤가 공백이 아닌 것(주소)', '*   See https://example.org/help for details[p.2].'],
+      ['쌍점이 없는 문장', '*   Loans rose by a fifth[p.1].'],
+      ['쌍점이 인용 안에만 있는 것(문서명에 쌍점이 든 교차 문서 인용)', '*   Loans rose by a fifth [Lecture 4: Heat p.3] in the autumn.'],
+      ['앞부분이 60자를 넘는 것', '*   Members who borrowed at least one digital title during the previous year: 8,400[p.2].'],
+      ['앞부분에 글자가 없는 것', '*   : 8,400[p.2].'],
+      ['앞부분에 굵은 글씨가 섞인 것', '*   The **median** wait: 19 days[p.4].'],
+    ])('%s', (_name, item) => {
+      const t = parseSummaryToTree(md('Main content:', item));
+      expect(titles(t)).toEqual(['Main content']);
+      expect(t[0]!.children).toEqual([]);
+    });
+
+    // 평문 항목들 사이에 쌍점이 든 문장이 하나 끼어 있으면 그것은 주제가 아니라 문장이다(표본: "Growth was attributed to three factors: …").
+    it('형제 항목의 절반이 안 되면 본문이 딸린 라벨은 읽지 않는다', () => {
+      const t = parseSummaryToTree(md(
+        'Main content:',
+        '*   Loans rose by a fifth[p.1].',
+        '*   Growth had three causes: the app, the challenge and the budget[p.1].',
+        '*   Audiobook loans grew too[p.1].',
+      ));
+      expect(titles(t)).toEqual(['Main content']);
+      expect(t[0]!.children).toEqual([]);
+    });
+
+    it('형제 항목의 절반 이상이면 읽는다', () => {
+      const t = parseSummaryToTree(md(
+        'Examples:',
+        '*   App usage: 61 percent of loans came through the app[p.2].',
+        '*   Loans peaked in August[p.3].',
+      ));
+      expect(titles(t[0]!.children)).toEqual(['App usage']);
+    });
+
+    it('절반은 목록마다 따로 센다 — 구획이 바뀌면 새 목록이다', () => {
+      const t = parseSummaryToTree(md(
+        'Key concepts:',
+        '*   Active member: A member who borrowed a title[p.2].',
+        '',
+        'Main content:',
+        '*   Loans rose by a fifth[p.1].',
+        '*   Audiobook loans grew too[p.1].',
+        '*   Waiting times fell[p.4].',
+      ));
+      expect(titles(t[0]!.children)).toEqual(['Active member']);
+    });
+
+    it('본문 없이 쌍점으로 끝난 항목은 형제가 모두 문장이어도 읽는다 — 아래 항목들의 상위다', () => {
+      const t = parseSummaryToTree(md(
+        'Main content:',
+        '*   Heat capacity depends on the process[p.3].',
+        '*   Work is the area under the curve[p.2].',
+        '*   Four special processes are defined:',
+        '    *   Isochoric: The volume is constant[p.4].',
+        '    *   Isobaric: The pressure is constant[p.4].',
+      ));
+      expect(titles(t[0]!.children)).toEqual(['Four special processes are defined']);
+      expect(titles(t[0]!.children[0]!.children)).toEqual(['Isochoric', 'Isobaric']);
+    });
+  });
+
+  describe('굵은 구조가 있으면 물러난다', () => {
+    it('굵은 구획이 있는 요약에서는 꾸밈 없는 구획 이름도 라벨도 읽지 않는다 — 종전 트리 그대로', () => {
+      const t = parseSummaryToTree(md(
+        '**핵심 개념**',
+        '- 내부 에너지: 분자들의 총 에너지[p.1].',
+        '- 열: 온도 차이로 이동하는 에너지[p.1].',
+        '',
+        '참고:',
+        '- 값은 바뀔 수 있다[p.2].',
+      ));
+      expect(titles(t)).toEqual(['핵심 개념']);
+      expect(t[0]).toMatchObject({ page: 1, children: [] });
+    });
+
+    // 표본(gemma4:e2b · 영어 · 기술 문서 3/3): 구획 이름은 맨 글씨인데 그 아래 번호 목록의 라벨만 굵다.
+    // 굵은 구획이 없으니 구획 이름은 읽고, 굵은 라벨이 있으니 굵지 않은 `이름: 본문` 은 본문으로 둔다.
+    it('굵은 라벨만 있는 요약에서는 꾸밈 없는 구획 이름을 읽어 그 라벨들의 상위로 삼는다', () => {
+      const t = parseSummaryToTree(md(
+        'Key concepts:',
+        '*   API key: Needed for every call [p.1].',
+        '',
+        'Main content:',
+        '1.  **Overview**: JSON over HTTPS [p.1].',
+        '2.  **Rate limits**: 120 requests per minute [p.3].',
+      ));
+      expect(titles(t)).toEqual(['Key concepts', 'Main content']);
+      expect(t[0]).toMatchObject({ page: 1, children: [] });
+      expect(titles(t[1]!.children)).toEqual(['Overview', 'Rate limits']);
+    });
+
+    // 긴 문서: 파트별 요약은 굵게 쓰고 통합 요약만 맨 글씨로 쓴 경우. 읽지 않는 앞쪽의 꾸밈이 뒤쪽을 막으면 안 된다.
+    it('제목 하나 앞쪽(파트별 요약)의 굵은 글씨는 뒤쪽 판정에 끼지 않는다', () => {
+      const t = parseSummaryToTree(md(
+        '**Part section**', '- **Part label**: From a part summary[p.1].', '', '---', '',
+        '## Integrated Summary', '',
+        'Key concepts',
+        '*   Network trend: Visits rose across the network[p.3].',
+      ));
+      expect(titles(t)).toEqual(['Integrated Summary']);
+      expect(titles(t[0]!.children)).toEqual(['Key concepts']);
+      expect(titles(t[0]!.children[0]!.children)).toEqual(['Network trend']);
+    });
+
+    it('헤딩이 둘 이상이면 종전대로 헤딩만 읽는다', () => {
+      const t = parseSummaryToTree(md('## Overview', '', 'Key concepts:', '*   Term: Meaning[p.1].', '', '## Conclusion', '', 'Key points:', '*   Point[p.2].'));
+      expect(titles(t)).toEqual(['Overview', 'Conclusion']);
+      expect(t.every((n) => n.children.length === 0)).toBe(true);
+    });
+  });
+
+  it('미닫힌 코드펜스가 그 뒤의 구조를 삼키지 않는다', () => {
+    const t = parseSummaryToTree(md('Before:', '*   Item[p.1].', '', '```', 'code', '', 'After:', '*   Label: text[p.2].'));
+    expect(titles(t)).toEqual(['Before', 'After']);
+    expect(titles(t[1]!.children)).toEqual(['Label']);
+  });
+
+  it('입력에 비례하는 시간에 끝난다', () => {
+    const big = Array.from({ length: 4000 }, (_, i) => (i % 5 === 0 ? `Section ${i}:` : `*   Label ${i}: ${'a'.repeat(60)}[p.${(i % 90) + 1}].`)).join('\n');
+    const t0 = performance.now();
+    const t = parseSummaryToTree(big);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(t).toHaveLength(800);
+    expect(t[0]!.children).toHaveLength(4);
+  });
+});

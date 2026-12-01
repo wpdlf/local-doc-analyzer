@@ -1,9 +1,10 @@
 import { test, expect, _electron as electron } from '@playwright/test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { requireOllama } from './ollama-gate';
+import { launchElectron, sendDropPath, openAndFlushSession, cleanupDir } from './helpers';
 
 // 요약 마인드맵 E2E 스모크 (로컬 전용: 실제 Ollama 필요).
 // 실 문서 로드 → 실 Ollama 요약 → 텍스트/마인드맵 토글 → 마인드맵 렌더 확인 → (있으면)
@@ -96,5 +97,95 @@ test('요약 마인드맵 — 실 요약 → 텍스트/마인드맵 토글 → �
     expect(pageErrors, `page errors: ${pageErrors.map((e) => e.message).join('; ')}`).toHaveLength(0);
   } finally {
     await app.close();
+  }
+});
+
+/**
+ * 모델 없이 도는 쪽(CI) — 굵은 글씨도 헤딩도 쓰지 않은 요약에서 지도가 그려지는가.
+ *
+ * 기본 모델(gemma4:e2b)의 영어 요약이 이 꼴이다: 구획은 `Key concepts:` 같은 맨 글씨 줄, 주제는 쌍점으로 끊은
+ * 목록 항목. v1.13.1 까지는 헤딩과 굵은 구조만 읽어 영어 요약의 마인드맵이 "No headings found…" 이기 일쑤였다
+ * (실앱 표본 12건 중 7건).
+ * 요약은 저장된 세션에 직접 심는다(지도는 요약 본문에서 만들어지므로 모델이 필요 없다). 요약 복원 → 토글 →
+ * 파서 → 트리 렌더 → 배지 → 원문 뷰어의 실배선은 그대로 탄다.
+ */
+const PLAIN_SUMMARY = [
+  'Key concepts:',
+  '*   API gateway: The single entry point for every request [p.1].',
+  '*   Rate limit: The number of requests one key may send in a minute [p.2].',
+  '',
+  'Main content:',
+  '*   Routing:',
+  '    *   Requests are passed on to one of three services [p.1].',
+  '*   Limits: Each key may send 120 requests per minute [p.2].',
+  '',
+  'Key points:',
+  '*   One place checks every key [p.3].',
+  '',
+].join('\n');
+
+test('요약 마인드맵 — 꾸밈 없는 구획 이름과 라벨로 쓴 요약도 지도가 그려지고 배지로 원문에 간다', async () => {
+  // 콜드 Electron 2회 기동.
+  test.setTimeout(120000);
+  const userDataDir = mkdtempSync(join(tmpdir(), 'doc-analyzer-mmplain-'));
+  const docsDir = mkdtempSync(join(tmpdir(), 'doc-analyzer-mmplain-docs-'));
+  const pathA = join(docsDir, 'plain.pdf');
+  const pathFlush = join(docsDir, 'flush.pdf');
+  const bufA = await makePdf('API Gateway');
+  const bufFlush = await makePdf('FLUSH', 1);
+  writeFileSync(pathA, bufA);
+  writeFileSync(pathFlush, bufFlush);
+
+  try {
+    // ── 1차 기동: 문서를 열어 세션을 디스크에 남긴다 ──
+    let docHash: string;
+    const r1 = await launchElectron(userDataDir, {
+      provider: 'claude', uiLanguage: 'en', summaryLanguage: 'en', theme: 'light', persistSessions: true,
+    });
+    try {
+      await expect(r1.page.getByText('Drag document here or')).toBeVisible({ timeout: 15000 });
+      const entry = await openAndFlushSession(r1, {
+        userDataDir, fixture: pathA, header: 'plain.pdf (3p)', flushPath: pathFlush, flushBuf: bufFlush,
+      });
+      docHash = entry.docHash;
+    } finally {
+      await r1.app.close().catch(() => { /* 이미 종료 */ });
+    }
+
+    // ── 세션에 요약을 심는다 ──
+    const sessionFile = join(userDataDir, 'sessions', docHash, 'session.json');
+    const session = JSON.parse(readFileSync(sessionFile, 'utf-8')) as Record<string, unknown>;
+    session.summaries = { full: { content: PLAIN_SUMMARY, model: 'e2e', provider: 'claude' } };
+    session.summaryType = 'full';
+    writeFileSync(sessionFile, JSON.stringify(session), 'utf-8');
+
+    // ── 2차 기동: 같은 문서를 다시 열면 요약이 복원된다 ──
+    const r2 = await launchElectron(userDataDir);
+    try {
+      await expect(r2.page.getByText('Drag document here or')).toBeVisible({ timeout: 15000 });
+      await sendDropPath(r2.app, pathA, bufA.toString('base64'));
+      const toggle = r2.page.getByRole('button', { name: '🗺 Mind map' });
+      await expect(toggle).toBeVisible({ timeout: 60000 });
+      await toggle.click();
+
+      // 구획 3 · 그 아래 라벨 4 — 라벨 없는 항목("Requests are passed…" · "One place checks…")은 노드가 아니다.
+      const nav = r2.page.getByRole('navigation', { name: 'Summary mind map' });
+      await expect(nav).toBeVisible({ timeout: 10000 });
+      await expect(nav.getByRole('listitem')).toHaveCount(7);
+      for (const title of ['Key concepts', 'API gateway', 'Rate limit', 'Main content', 'Routing', 'Limits', 'Key points']) {
+        await expect(nav.getByText(title, { exact: true })).toBeVisible();
+      }
+
+      // 라벨의 배지로 원문에 간다(`Rate limit` 의 [p.2]).
+      await nav.locator('button').filter({ hasText: /^\[p\.2\]$/ }).first().click();
+      await expect(r2.page.getByRole('region', { name: 'Source Viewer' })).toBeVisible({ timeout: 15000 });
+
+      expect(r2.pageErrors, `page errors: ${r2.pageErrors.map((e) => e.message).join('; ')}`).toHaveLength(0);
+    } finally {
+      await r2.app.close().catch(() => { /* 이미 종료 */ });
+    }
+  } finally {
+    cleanupDir(userDataDir);
+    cleanupDir(docsDir);
   }
 });

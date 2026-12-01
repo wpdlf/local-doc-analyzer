@@ -114,7 +114,7 @@ gh attestation verify ./Local-Doc-Analyzer-Setup-x.x.x.exe --repo wpdlf/local-do
 
 ### 3. View & Save Results
 - The summary streams to the screen in real time
-- Switch between **Text** and **Mind map** with the toggle in the summary header — the mind-map turns the summary's headings into a collapsible tree you can navigate, with a `[p.N]` badge on each node to jump to the source page. A short summary with no headings is mapped from its bold sub-headings instead
+- Switch between **Text** and **Mind map** with the toggle in the summary header — the mind-map turns the summary's headings into a collapsible tree you can navigate, with a `[p.N]` badge on each node to jump to the source page. A short summary with no headings is mapped from its bold sub-headings instead, and one with no bold text either from its plain section names (`Key concepts:`) and `Label: …` list items
 - **Formulas are typeset** — the summary prompts ask the AI to carry important formulas over from the source, and those come back as mathematical notation rather than raw LaTeX. If one arrives malformed, only that fragment is marked in its original text; the rest of the summary keeps its formatting. Summaries saved before this existed are typeset too, the next time you open them
 - Save with **Export `.md`** or **Export PDF** (a formatted PDF with headings/tables/citations), or copy to clipboard with **Copy**
 - Closing the summary is non-destructive — it collapses to the document screen, and **View summary / Continue Q&A** reopens it with the Q&A thread intact
@@ -227,7 +227,7 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 - Multi-document tabs — keep several documents open and switch between them; only the active document's heavy state stays in memory (instant restore on switch). Collection mode searches across the open documents in a single question, with source-attributed citations; save a set as a named collection and generate unified/comparison summaries across it
 - PDF outline navigation — PDF documents with a built-in table of contents get a collapsible outline sidebar in the viewer for one-click jump to any section
 - Viewer zoom — 50–300% via header buttons, `Ctrl`+wheel, or `Ctrl`+`=`/`-`/`0`; keeps your place while rescaling and remembers the level across restarts
-- Summary mind-map — a Text/Mind-map toggle renders the summary's heading hierarchy as a collapsible tree (or its bold sub-headings, for short summaries that have no headings); each node carries its page citation as a `[p.N]` badge for one-click jump to the source page (keyboard- and screen-reader-friendly, no extra dependencies)
+- Summary mind-map — a Text/Mind-map toggle renders the summary's heading hierarchy as a collapsible tree (or, for short summaries that have no headings, its bold sub-headings — failing that, its plain section names and labels); each node carries its page citation as a `[p.N]` badge for one-click jump to the source page (keyboard- and screen-reader-friendly, no extra dependencies)
 - Mathematical notation — formulas are typeset in summaries, Q&A answers, and exported PDFs via the browser engine's built-in mathematical layout, so no webfonts are downloaded and screen readers read an equation's structure rather than its source. Currency amounts such as `$100` are never mistaken for mathematics
 - Dark mode, instant Korean/English switching — the UI language is auto-detected from your OS locale on first run, with a toggle on the setup screen; screen-reader and keyboard accessibility
 
@@ -240,7 +240,7 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 - Self-updating — new versions are detected on startup and installed with one click; downloads never start without consent, and in-progress work is saved before the app restarts
 
 **Quality assurance**
-- 3558 unit tests + Playwright E2E + CI quality gates, plus a 4-agent parallel QA round on every release
+- 3612 unit tests + Playwright E2E + CI quality gates, plus a 4-agent parallel QA round on every release
 - Build integrity — installer SHA-256 hashes + Sigstore attestation published automatically
 - Detailed improvement/fix history: [docs/HISTORY.md](docs/HISTORY.md) (Korean)
 
@@ -271,7 +271,7 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 | API usage on PDFs went up after updating to v1.13.0 | Earlier versions extracted no pictures from PDFs, so image analysis did nothing for them. It now works, and with Claude, OpenAI, or Gemini each picture is a billed Vision request (up to 50 per document). Scanned pages of up to 4 megapixels are also described as images, in addition to OCR. Turn off **Image Analysis** in Settings if you don't want this |
 | I updated but the app still uses gemma3 | That is intended: an existing install keeps its model and is not made to download the new default (4.6GB). To switch, install `gemma4:e2b` under Settings → Model Management and select it |
 | A model download fails | The error now includes the reason Ollama gave. gemma4 needs Ollama 0.30.9 or newer — if the reason says your Ollama is too old, update it from [ollama.com](https://ollama.com) and retry. Also check disk space (about 5GB for the default setup) and the network; a single model download is given up to 45 minutes |
-| The mind map is empty | The mind map is built from the summary's headings, or from its bold sub-headings when there are fewer than two headings. A summary written as a flat list has neither — summarize again, or use a model that structures its output. With gemma4:e2b this depends on the summary language: Korean summaries in our samples always had sub-headings, while three English summaries of one short document used plain section labels (`Key concepts:`) and produced an empty or one-item map. gemma3 structured its output about half the time |
+| The mind map is empty | The mind map is built from the summary's headings; when there are fewer than two, from its bold sub-headings; and when there is no bold structure either, from plain section names (`Key concepts:` followed by a list) and `Label: …` list items. A summary written only as paragraphs or as a flat list of sentences has none of these — summarize again, or use a model that structures its output. Up to v1.13.1 the plain form was not read, so English summaries from gemma4:e2b — which writes its section names without bold or `#` — gave an empty or one-item map; update to a later version. gemma3 structured its output about half the time |
 | API key error | Verify the key format in Settings. Claude: `sk-ant-...`, OpenAI: `sk-...`, Gemini: `AIza...` |
 | Claude/OpenAI/Gemini unavailable | Save the API key first, then select the provider |
 | Settings shows "Cannot verify key" | The key file could not be read at that moment — usually antivirus or a search indexer holding it briefly. The key has not been lost; reopen Settings in a moment. This is deliberately distinct from "no key saved" so a locked file never looks like a missing key |
@@ -315,7 +315,7 @@ For image-based/scanned PDFs where text extraction fails, Vision AI recognizes t
 | Markdown · math | react-markdown + remark-gfm; KaTeX in MathML-only output (no webfonts, no CSP relaxation) — shared by the on-screen renderer and PDF export |
 | Build | electron-vite + electron-builder (Windows NSIS — macOS DMG paused until notarization credentials are in place) |
 | Auto-update | electron-updater (GitHub Releases feed) — check on startup, download and install only on user consent, renderer flush before install |
-| Testing | Vitest, 3558 unit tests / 159 files (renderer·shared 2536 + main 1022) + Playwright E2E (15 CI-deterministic tests) + `tsc --noEmit` type check + CI coverage gates (85/78/85/88) |
+| Testing | Vitest, 3612 unit tests / 160 files (renderer·shared 2590 + main 1022) + Playwright E2E (18 CI-deterministic tests) + `tsc --noEmit` type check + CI coverage gates (85/78/85/88) |
 | i18n | In-house (i18n.ts) — 400+ keys, useT() hook, template substitution |
 | API key security | Electron safeStorage (OS keychain encryption), decrypted only in the Main process |
 | Shared constants | `src/shared/constants.ts` — shared between Main/Renderer (prevents drift of MAX_PDF_SIZE etc.) |
@@ -370,7 +370,7 @@ src/
     │   ├── use-qa.ts          # Q&A chat hook (RAG semantic search + keyword fallback, history)
     │   ├── vector-store.ts    # In-memory vector store (cosine similarity, dimension checks)
     │   ├── store.ts           # Zustand state (summary + Q&A + RAG index)
-    │   └── __tests__/         # Unit tests (3558, 159 files)
+    │   └── __tests__/         # Unit tests (3612, 160 files)
     └── types/
         └── index.ts       # Type definitions + provider model constants
 ```
@@ -565,8 +565,8 @@ The threat model and mitigations currently in place. For the detailed per-versio
 
 ## Quality Assurance
 
-- **3558 unit tests / 159 files** — renderer·shared 2536 + main 1022. The main process is behavior-tested through an electron mocking harness covering IPC handlers, OllamaManager, the API key store, ai-service, and cross-session search; the renderer/preload layer (all 21 components, the app shell itself, and core libraries such as use-summarize/use-session/pdf-parser/safe-markdown and the preload bridge) is behavior-tested via happy-dom
-- **Playwright E2E** — 15 CI-deterministic tests driving the real Electron build (cold-start wizard, PDF parse, picture extraction from PDFs by the real PDF engine, opening a Word document through to a citation jump, opening PowerPoint · HWPX · HWP documents, zoom and closing the source panel, session/settings persistence across restart, upload-error paths, and the browser engine's mathematical layout that formula rendering depends on), all AI-independent; multi-tab restore and summarize/Q&A/collection flows are covered by local-only Ollama specs
+- **3612 unit tests / 160 files** — renderer·shared 2590 + main 1022. The main process is behavior-tested through an electron mocking harness covering IPC handlers, OllamaManager, the API key store, ai-service, and cross-session search; the renderer/preload layer (all 21 components, the app shell itself, and core libraries such as use-summarize/use-session/pdf-parser/safe-markdown and the preload bridge) is behavior-tested via happy-dom
+- **Playwright E2E** — 18 CI-deterministic tests driving the real Electron build (cold-start wizard, PDF parse, picture extraction from PDFs by the real PDF engine, opening a Word document through to a citation jump, opening PowerPoint · HWPX · HWP documents, zoom and closing the source panel, a citation jump landing at the top of the cited page of a long PDF and staying there when the panel is resized, a mind map drawn from a summary that uses neither headings nor bold text, session/settings persistence across restart, upload-error paths, and the browser engine's mathematical layout that formula rendering depends on), all AI-independent; multi-tab restore and summarize/Q&A/collection flows are covered by local-only Ollama specs
 - **CI gates** — `tsc --noEmit` (strict, incl. a separate e2e type-check project), enforced coverage thresholds (85/78/85/88), lockfile version sync check, tag ↔ `package.json` version match, two blocking `npm audit` gates (the whole production tree, plus a lockfile-closure check that covers the transitive dependencies of everything actually shipped), a build-time check that the math chunk never leaks into the eager bundle, Node 22/24 matrix plus a Windows unit-test leg
 - **Packaged-app gate (release only)** — the release workflow launches the actual packaged binary before uploading any asset, and verifies that the renderer boots and parses a real PDF **from inside the asar alone**, plus an asar size ceiling. Every other E2E spec runs the source tree's `out/`, where the repo's `node_modules` is still visible — so none of them can catch a packaging regression
 - **4-agent parallel QA** — a full-codebase QA round on every release, each agent taking a different axis (recent code, concurrency, persistence, packaging/CI, …). Zero blocking findings for 50+ consecutive rounds; what the rounds actually surface now is the expensive-but-quiet class — data that disappears without an error, and answers that look correct but aren't. Two examples fixed in v0.31.42: on documents whose first pages are a table of contents, those contents lines consumed the chapter numbers and every real chapter after them was suppressed — chapter summaries lost all but one; and opening a document while Ollama was not running deleted its stored search index, so reopening meant re-embedding the whole file. The rounds are also, by design, where regressions introduced by earlier fixes surface: of the findings in that round, five traced back to fixes shipped in the two rounds before it — which is why each fix now lands with a test that reproduces the defect first
