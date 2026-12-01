@@ -1,0 +1,26 @@
+<!--
+  앱 아이콘 원본 — 문서 한 장에서 한 줄을 형광펜으로 짚은 모양(요약 · 인용).
+  icon.png(512px) 와 src/renderer/assets/logo.png(48px) 는 이 파일에서 굽는다: npx electron scripts/render-icon.cjs
+  작업 표시줄의 16px 에서도 "흰 문서 + 노란 줄" 로 읽혀야 한다 — 요소를 더할 때는 그 크기로 구워서 볼 것.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="40" y1="24" x2="472" y2="488">
+      <stop offset="0" stop-color="#5C9DFF"/>
+      <stop offset="1" stop-color="#2A4BD7"/>
+    </linearGradient>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EDF2FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#tile)"/>
+  <path d="M152,92 H308 L384,168 V420 Q384,444 360,444 H152 Q128,444 128,420 V116 Q128,92 152,92 Z" fill="#17308F" opacity="0.22"/>
+  <path d="M152,80 H308 L384,156 V408 Q384,432 360,432 H152 Q128,432 128,408 V104 Q128,80 152,80 Z" fill="url(#page)"/>
+  <path d="M308,80 V136 Q308,156 328,156 H384 Z" fill="#BFD3FF"/>
+  <rect x="168" y="190" width="104" height="24" rx="12" fill="#8FB0F7"/>
+  <rect x="150" y="236" width="212" height="56" rx="16" fill="#FFD666"/>
+  <rect x="168" y="252" width="176" height="24" rx="12" fill="#C98A00" opacity="0.6"/>
+  <rect x="168" y="314" width="176" height="24" rx="12" fill="#CBDBFD"/>
+  <rect x="168" y="360" width="112" height="24" rx="12" fill="#CBDBFD"/>
+</svg>
