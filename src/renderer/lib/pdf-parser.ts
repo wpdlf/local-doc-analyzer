@@ -929,6 +929,34 @@ export function shouldExtractMoreImages(acceptedCount: number, examinedCount: nu
   return acceptedCount < MAX_TOTAL_IMAGES && examinedCount < MAX_EXAMINED_IMAGES;
 }
 
+/**
+ * pdfjs 가 `page.objs.get` 으로 돌려주는 그림. 둘 중 하나로 온다:
+ *  - `bitmap` — 워커가 이미 디코딩한 그림(무손실은 ImageBitmap, JPEG 는 VideoFrame). 이때 `data` 는 null 이다.
+ *  - `data` — 픽셀 배열(RGBA · RGB · 회색조). OffscreenCanvas 를 못 쓰는 환경이나 옛 pdfjs.
+ *
+ * 2026-12 까지 추출기는 `data` 만 받았다. 실측(pdfjs-dist 6.3.289 · Electron 44)으로는 JPEG · 무손실 RGB · 투명 ·
+ * 회색조 **전부** `bitmap` 으로 와서, PDF 의 그림이 한 장도 뽑히지 않고 있었다 — 이미지 분석이 켜져 있어도
+ * 조용히 아무 일도 하지 않았다(그림 없는 문서와 구분되지 않아 안내도 없었다). 유닛 테스트는 옛 꼴을 흉내 내고
+ * 있어 초록이었다. 진짜 pdfjs 로 확인하는 것은 e2e/pdf-images.spec.ts 다.
+ */
+export type PdfjsImage =
+  | { width: number; height: number; bitmap: CanvasImageSource }
+  | { width: number; height: number; data: Uint8ClampedArray };
+
+/** `page.objs.get` 이 준 객체에서 그릴 수 있는 그림을 읽는다 — 순수. 그림이 아니면 null. */
+export function readPdfjsImage(obj: unknown): PdfjsImage | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const o = obj as { width?: unknown; height?: unknown; data?: unknown; bitmap?: unknown };
+  if (typeof o.width !== 'number' || typeof o.height !== 'number') return null;
+  // bitmap 이 먼저다 — pdfjs 가 화면에 그릴 때 쓰는 것과 같은 원본이다.
+  if (o.bitmap && typeof o.bitmap === 'object') {
+    return { width: o.width, height: o.height, bitmap: o.bitmap as CanvasImageSource };
+  }
+  const data = o.data as Uint8ClampedArray | null | undefined;
+  if (data && data.length > 0) return { width: o.width, height: o.height, data };
+  return null;
+}
+
 async function extractPageImages(
   page: PDFPageProxy,
   pageIndex: number,
@@ -978,9 +1006,9 @@ async function extractPageImages(
     // 여기서부터가 비싼 구간(objs.get → 디코딩 → 캔버스 → base64). 채택되든 거절되든 "본 것"으로
     // 센다 — 거절만 반복되는 문서(고해상 스캔·반복 로고)에서 작업량이 무한히 늘지 않도록.
     if (stats) stats.examined++;
-    let imgData: { width: number; height: number; data: Uint8ClampedArray; kind?: number } | null = null;
+    let imgData: PdfjsImage | null = null;
     try {
-      imgData = await new Promise((resolve, reject) => {
+      imgData = await new Promise<PdfjsImage>((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
           if (!settled) { settled = true; reject(new Error('timeout')); }
@@ -989,16 +1017,9 @@ async function extractPageImages(
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          if (obj && typeof obj === 'object' && 'width' in obj && 'height' in obj && 'data' in obj) {
-            const imgObj = obj as { width: number; height: number; data: Uint8ClampedArray; kind?: number };
-            if (typeof imgObj.width === 'number' && typeof imgObj.height === 'number' && imgObj.data && imgObj.data.length > 0) {
-              resolve(imgObj);
-            } else {
-              reject(new Error('invalid image data'));
-            }
-          } else {
-            reject(new Error('not an image'));
-          }
+          const image = readPdfjsImage(obj);
+          if (image) resolve(image);
+          else reject(new Error('not an image'));
         });
       });
     } catch {
@@ -1006,14 +1027,13 @@ async function extractPageImages(
     }
 
     if (!imgData || imgData.width < MIN_IMAGE_SIZE || imgData.height < MIN_IMAGE_SIZE) continue;
-    if (!imgData.data || imgData.data.length === 0) continue;
     const pixels = imgData.width * imgData.height;
     if (pixels > MAX_IMAGE_PIXELS) continue; // OOM 방지
     // RGBA 변환 출력 크기 체크 (CMYK 등 배치 병렬 처리 시 메모리 보호)
     if (pixels * 4 > 16 * 1024 * 1024) continue; // 16MB per image
 
     try {
-      const base64 = await imageDataToBase64(imgData.width, imgData.height, imgData.data);
+      const base64 = await imageToBase64(imgData);
       if (base64) {
         images.push({
           pageIndex,
@@ -1036,7 +1056,7 @@ async function extractPageImages(
  * pdfjs 이미지의 raw 픽셀 버퍼를 RGBA(length = width*height*4)로 정규화한다.
  * 포맷은 데이터 길이로 추정: RGBA(>=px*4) / RGB(>=px*3) / grayscale(>=px). 1바이트/픽셀
  * 미만(예: 손상/부분 버퍼)은 비지원으로 null. RGB→A=255, grayscale→RGB 동값+A=255.
- * 순수 함수(캔버스 비의존)라 단위 테스트 대상 — imageDataToBase64 의 canvas 경로(happy-dom
+ * 순수 함수(캔버스 비의존)라 단위 테스트 대상 — imageToBase64 의 canvas 경로(happy-dom
  * 한계로 E2E 영역)와 분리해 분류·확장 분기를 가드한다.
  * 주의: CMYK 도 4채널(px*4)이라 RGBA 로 분류된다 — 길이 기반 추정의 알려진 한계.
  */
@@ -1045,7 +1065,7 @@ export function expandToRgba(
   height: number,
   data: Uint8ClampedArray,
 ): Uint8ClampedArray<ArrayBuffer> | null {
-  // 반환은 ArrayBuffer-backed 로 좁힘 — 호출부 imageDataToBase64 의 `new ImageData(rgbaData, …)`
+  // 반환은 ArrayBuffer-backed 로 좁힘 — 호출부 imageToBase64 의 `new ImageData(rgbaData, …)`
   // 가 ImageDataArray(Uint8ClampedArray<ArrayBuffer>)를 요구하기 때문.
   const pixelCount = width * height;
   const isRGBA = data.length >= pixelCount * 4;
@@ -1079,11 +1099,8 @@ export function expandToRgba(
   return rgbaData;
 }
 
-async function imageDataToBase64(
-  width: number,
-  height: number,
-  data: Uint8ClampedArray,
-): Promise<string | null> {
+async function imageToBase64(image: PdfjsImage): Promise<string | null> {
+  const { width, height } = image;
   // C5-R2(QA cycle5): canvas 를 try 밖으로 호이스트하고 finally 에서 일괄 해제. 이전엔 정상/
   // ctx-거부 경로만 명시 해제하고 catch(putImageData/drawImage/convertToBlob throw — 정확히
   // 메모리 압박 상황)는 lazy GC 에 맡겨, 배치 병렬(페이지 10×이미지 10) 실패가 겹치면 최대
@@ -1100,14 +1117,22 @@ async function imageDataToBase64(
       targetH = Math.round(height * scale);
     }
 
-    srcCanvas = new OffscreenCanvas(width, height);
-    const srcCtx = srcCanvas.getContext('2d');
-    if (!srcCtx) return null;
+    // 그릴 원본. bitmap 은 그대로 그릴 수 있고(pdfjs 소유 — 닫지 않는다. page.cleanup 이 정리한다),
+    // 픽셀 배열은 중간 캔버스에 올려야 크기를 줄여 그릴 수 있다.
+    let source: CanvasImageSource;
+    if ('bitmap' in image) {
+      source = image.bitmap;
+    } else {
+      srcCanvas = new OffscreenCanvas(width, height);
+      const srcCtx = srcCanvas.getContext('2d');
+      if (!srcCtx) return null;
 
-    const rgbaData = expandToRgba(width, height, data);
-    if (!rgbaData) return null; // 비지원 포맷 (1바이트/픽셀 미만)
+      const rgbaData = expandToRgba(width, height, image.data);
+      if (!rgbaData) return null; // 비지원 포맷 (1바이트/픽셀 미만)
 
-    srcCtx.putImageData(new ImageData(rgbaData, width, height), 0, 0);
+      srcCtx.putImageData(new ImageData(rgbaData, width, height), 0, 0);
+      source = srcCanvas;
+    }
 
     canvas = new OffscreenCanvas(targetW, targetH);
     const ctx = canvas.getContext('2d');
@@ -1115,7 +1140,11 @@ async function imageDataToBase64(
       // 2번째 2D 컨텍스트 거부 — 메모리 압박 시 더 자주 발생. finally 가 즉시 해제.
       return null;
     }
-    ctx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+    // JPEG 에는 투명도가 없어 투명한 바탕은 검정으로 인코딩된다 — 바탕이 투명한 도식 · 로고가 검은 바탕 위의
+    // 검은 글씨가 되어 Vision 이 읽지 못한다. 흰 바탕을 먼저 깐다(불투명한 그림에는 영향이 없다).
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(source, 0, 0, targetW, targetH);
 
     const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
     const buffer = await blob.arrayBuffer();

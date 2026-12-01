@@ -269,9 +269,9 @@ describe('PDF 경로와 크기 규칙 drift', () => {
     expect(valueOf('MIN_IMAGE_SIZE')).toBe(MIN_IMAGE_SIZE);
     expect(valueOf('MAX_IMAGE_EDGE')).toBe(MAX_IMAGE_EDGE);
     expect(valueOf('MAX_IMAGE_PIXELS')).toBe(MAX_IMAGE_PIXELS);
-    // 재인코딩 품질은 imageDataToBase64(추출 그림) 본문 안의 것만 본다 — 같은 파일의 OCR 페이지
+    // 재인코딩 품질은 imageToBase64(추출 그림) 본문 안의 것만 본다 — 같은 파일의 OCR 페이지
     // 렌더(renderPageToImage)는 다른 품질(0.85)을 쓴다.
-    const fnStart = src.indexOf('async function imageDataToBase64');
+    const fnStart = src.indexOf('async function imageToBase64');
     expect(fnStart).toBeGreaterThan(-1);
     const quality = /convertToBlob\(\{\s*type:\s*'image\/jpeg',\s*quality:\s*([\d.]+)\s*\}\)/.exec(src.slice(fnStart))?.[1];
     expect(quality).toBe(String(JPEG_QUALITY));

@@ -173,7 +173,7 @@ describe('PDF Parser - detectChapters via parsePdf (multi-chapter)', () => {
 //
 // R37 P6 (QA M6): 이전 버전은 objs.get 을 동기 mock(mockReturnValue)으로 두고 OPS 도
 // 미모킹이라 실제 추출이 0장 → `<= 50` 단언이 0<=50 으로 공허 통과했다. 이제 (1) objs.get
-// 을 실제 콜백 형태로, (2) OffscreenCanvas/ImageData 를 mock 해 imageDataToBase64 가 실제
+// 을 실제 콜백 형태로, (2) OffscreenCanvas/ImageData 를 mock 해 imageToBase64 가 실제
 // 산출물을 내도록 하고, (3) `=== 50` 으로 캡이 실제로 작동했음을 단언한다.
 describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
   it('다수 페이지가 동시에 이미지를 추출하면 정확히 50장으로 캡된다', async () => {
@@ -181,7 +181,7 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
     const PAGES = 10;
     const OPS_PER_PAGE = 100; // MAX_IMAGES_PER_PAGE(10)로 페이지당 10장까지만 추출됨
 
-    // imageDataToBase64 가 통과하려면 MIN_IMAGE_SIZE(50) 이상 + RGBA data 충족 필요.
+    // imageToBase64 가 통과하려면 MIN_IMAGE_SIZE(50) 이상 + RGBA data 충족 필요.
     const W = 64;
     const H = 64;
     const fakeImage = {
@@ -190,7 +190,7 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
       data: new Uint8ClampedArray(W * H * 4).fill(200),
     };
 
-    // OffscreenCanvas / ImageData mock — node 환경엔 없어 원래 imageDataToBase64 가 null 을
+    // OffscreenCanvas / ImageData mock — node 환경엔 없어 원래 imageToBase64 가 null 을
     // 반환(0장)했다. 최소 동작 stub 으로 base64 산출 경로를 활성화한다.
     class FakeImageData {
       data: Uint8ClampedArray;
@@ -209,7 +209,7 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
       width: number;
       height: number;
       constructor(w: number, h: number) { this.width = w; this.height = h; }
-      getContext() { return { putImageData() {}, drawImage() {} }; }
+      getContext() { return { fillStyle: '', fillRect() {}, putImageData() {}, drawImage() {} }; }
       async convertToBlob() {
         const n = blobSeq++;
         return { async arrayBuffer() { return new Uint8Array([n & 0xff, (n >> 8) & 0xff, 1, 2, 3, 4, 5, 6]).buffer; } };
@@ -282,7 +282,7 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
     class FakeOffscreenCanvas {
       width: number; height: number;
       constructor(w: number, h: number) { this.width = w; this.height = h; }
-      getContext() { return { putImageData() {}, drawImage() {} }; }
+      getContext() { return { fillStyle: '', fillRect() {}, putImageData() {}, drawImage() {} }; }
       async convertToBlob() { return { async arrayBuffer() { return new ArrayBuffer(8); } }; }
     }
 
