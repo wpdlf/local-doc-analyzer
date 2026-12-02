@@ -74,7 +74,7 @@ beforeEach(() => {
   settingsApi.get.mockReset();
   settingsApi.set.mockReset().mockResolvedValue(undefined);
   useAppStore.setState({
-    settings: { ...DEFAULT_SETTINGS }, settingsLoadFailed: false, document: null, error: null, view: 'main',
+    settings: { ...DEFAULT_SETTINGS }, settingsLoadFailed: false, document: null, error: null, notice: null, view: 'main',
     ollamaStatus: { installed: false, running: false, models: [] },
   });
 });
@@ -141,6 +141,30 @@ describe('기동 시 기본 모델 — 기존 설치는 쓰던 모델을 그대�
     const text = document.body.textContent ?? '';
     expect(text).toContain(t('app.modelDownloadFail', { model: 'gemma4:e2b', error: detail }));
     expect(text.split(prefix).length - 1).toBe(1);
+  });
+
+  // QA36: 설치 마법사는 모델이 하나도 없을 때만 뜬다. 설정의 모델(저장된 'gemma3')을 지웠지만 다른 모델은
+  // 남은 기기는 마법사를 건너뛰어, 첫 요약이 "모델 'gemma3' 미설치" 로 실패했다(마법사 쪽만 고쳐져 있었다).
+  it('설정의 모델이 지워졌고 새 기본 모델이 깔려 있으면 그것으로 바꿔 저장하고 알린다', async () => {
+    await boot(['gemma4:e2b', 'nomic-embed-text:latest'], { model: 'gemma3' });
+    expect(pulled()).toEqual([]);
+    expect(useAppStore.getState().settings.model).toBe('gemma4:e2b');
+    await waitFor(() => expect(savedModels()).toEqual(['gemma4:e2b']));
+    expect(useAppStore.getState().notice?.message).toBe(t('setup.modelSwitched', { from: 'gemma3', to: 'gemma4:e2b' }));
+  });
+
+  it('기본 모델을 백그라운드로 받은 뒤에도 깔리지 않은 설정 모델을 받은 모델로 바꾼다', async () => {
+    const before = ['gemma3n:e4b', 'nomic-embed-text:latest'];
+    ollama.getStatus
+      .mockResolvedValueOnce({ installed: true, running: true, models: before })
+      .mockResolvedValue({ installed: true, running: true, models: [...before, 'gemma4:e2b'] });
+    settingsApi.get.mockResolvedValue({ model: 'qwen3.5:4b' });
+    await act(async () => { render(<App />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+    expect(pulled()).toEqual(['gemma4:e2b']);
+    expect(useAppStore.getState().settings.model).toBe('gemma4:e2b');
+    await waitFor(() => expect(savedModels()).toEqual(['gemma4:e2b']));
+    expect(useAppStore.getState().notice?.message).toBe(t('setup.modelSwitched', { from: 'qwen3.5:4b', to: 'gemma4:e2b' }));
   });
 
   it('설정을 읽지 못한 기동에서는 고정하지 않는다 — 스토어의 기본값은 사용자의 설정이 아니다', async () => {
