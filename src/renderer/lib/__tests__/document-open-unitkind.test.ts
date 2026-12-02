@@ -19,11 +19,11 @@ vi.mock('../extract/registry', () => ({
   resolveExtractor: vi.fn(),
 }));
 
-// QA34: openZip 호출 시점(isParsing 상태)·취소 타이밍을 보기 위해 실물을 감싼 spy 로 바꾼다 —
-// 기본 동작은 실물 그대로(fflate 해제)다.
+// QA34: zip 열기 호출 시점(isParsing 상태)·취소 타이밍을 보기 위해 실물을 감싼 spy 로 바꾼다 —
+// 기본 동작은 실물 그대로다. QA36: 문서 열기 경로의 진입점은 openZipAsync(양보 · 취소 · 작업 상한)다.
 vi.mock('../extract/zip', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../extract/zip')>();
-  return { ...actual, openZip: vi.fn(actual.openZip) };
+  return { ...actual, openZip: vi.fn(actual.openZip), openZipAsync: vi.fn(actual.openZipAsync) };
 });
 
 const lsStore: Record<string, string> = {};
@@ -39,7 +39,7 @@ import { openDocumentData, cancelDocumentParse, EXTRACTOR_ERROR_MESSAGE_KEYS, OP
 import { t } from '../i18n';
 import { tooManyUnitsParams } from '../pdf-parser';
 import { resolveExtractor } from '../extract/registry';
-import { openZip } from '../extract/zip';
+import { openZip, openZipAsync } from '../extract/zip';
 
 /** unitKind:'slide' 를 내놓는 가짜 추출기 — 실 슬라이드 추출기가 아직 없어 seam 을 대신 채운다. */
 const slideExtractor: Extractor = {
@@ -166,9 +166,33 @@ describe('document-open.ts — 비-PDF 경로 배선 (QA34)', () => {
  * 기회를 준 다음에 돌아야 하고, 그 사이 취소가 들어오면 해제 자체를 건너뛰어야 한다.
  */
 describe('document-open.ts — zip 해제 순서·취소 (QA34)', () => {
-  const openZipMock = openZip as unknown as ReturnType<typeof vi.fn>;
+  const openZipMock = openZipAsync as unknown as ReturnType<typeof vi.fn>;
 
-  it('openZip 은 isParsing=true 가 선 뒤에 호출된다', async () => {
+  // QA36(High): 동기 openZip(fflate)은 출력 0 블록 반복 1MB 에 렌더러를 6~9초 잡았다 — 양보도 취소도 없었다.
+  // 문서 열기는 openZipAsync 로만 풀고, 이번 파싱의 signal 을 넘겨 해제 도중의 취소가 해제 자체를 멈추게 한다.
+  it('문서 열기는 동기 openZip 이 아니라 openZipAsync 로 풀고, 이번 파싱의 signal 을 넘긴다', async () => {
+    await openDocumentData(makeZipBytes(), 'a.docx', '/x/a.docx');
+    expect(useAppStore.getState().error).toBeNull();
+    expect(openZip as unknown as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+    expect(openZipMock).toHaveBeenCalledTimes(1);
+    expect(openZipMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('해제 도중의 취소는 openZipAsync 가 ABORTED 로 끝내고 배너 없이 조용히 끝난다', async () => {
+    const real = openZipMock.getMockImplementation() as (d: ArrayBuffer, o?: object) => Promise<unknown>;
+    openZipMock.mockImplementationOnce((data: ArrayBuffer, o?: { signal?: AbortSignal }) => {
+      cancelDocumentParse();
+      expect(o?.signal?.aborted, '취소가 해제에 넘긴 signal 에 닿아야 한다').toBe(true);
+      return real(data, o);
+    });
+    await openDocumentData(makeZipBytes(), 'a.docx', '/x/a.docx');
+    const s = useAppStore.getState();
+    expect(s.document).toBeNull();
+    expect(s.error).toBeNull();
+    expect(s.isParsing).toBe(false);
+  });
+
+  it('openZipAsync 는 isParsing=true 가 선 뒤에 호출된다', async () => {
     let parsingAtUnzip: boolean | null = null;
     const real = openZipMock.getMockImplementation() as (d: ArrayBuffer) => unknown;
     openZipMock.mockImplementationOnce((data: ArrayBuffer) => {

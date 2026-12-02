@@ -94,7 +94,8 @@ async function loadExtractChain() {
     import('./extract/errors'),
   ]);
   return {
-    openZip: zip.openZip,
+    // QA36(High): 동기 openZip(fflate)이 아니라 양보 · 취소 · 작업 상한이 있는 openZipAsync 다 — zip.ts 참조.
+    openZipAsync: zip.openZipAsync,
     openCfb: cfb.openCfb,
     resolveExtractor: registry.resolveExtractor,
     toPdfDocument: normalize.toPdfDocument,
@@ -105,6 +106,8 @@ async function loadExtractChain() {
 /**
  * QA34(Low): isParsing=true 가 **그려질** 기회를 준다. 뒤따르는 zip 해제(fflate unzipSync,
  * 최대 300MB)는 동기라 이 양보 없이 들어가면 스피너·취소 버튼이 한 프레임도 그려지지 않는다.
+ * (QA36 이후 zip 해제는 openZipAsync 가 40ms 조각마다 스스로 양보하지만, CFB 열기는 여전히 동기이고
+ * 첫 조각 전에 스피너가 한 번 그려져야 하는 것은 같다 — 이 양보는 그대로 둔다.)
  * rAF→setTimeout 은 "다음 프레임이 그려진 뒤"를 보장하고, 창이 가려져 rAF 가 멈춘 경우(IPC 로
  * 들어온 파일 열기 — 최소화 상태에서도 온다)를 위해 짧은 타이머로 상한을 둔다.
  */
@@ -143,9 +146,13 @@ async function openContainerDocument(
     // 이미지 분석이 꺼져 있으면 zip 의 그림 파트는 풀지 않는다(QA34). CFB 는 bytes() 를 부를 때만 읽으므로
     // 거를 것이 없다 — 추출기가 extractImages=false 면 그림 스트림을 아예 읽지 않는다.
     const isCfb = hasCfbMagic(new Uint8Array(data, 0, Math.min(data.byteLength, 8)));
+    // QA36(High): zip 해제는 조각마다 양보하고 이 signal 로 해제 도중에도 멈춘다(ABORTED 는 아래 catch 가 그대로 올린다).
     const index = isCfb
       ? chain.openCfb(data)
-      : chain.openZip(data, opts.extractImages ? undefined : { filter: isNotMediaPart });
+      : await chain.openZipAsync(data, {
+        signal: opts.signal,
+        ...(opts.extractImages ? {} : { filter: isNotMediaPart }),
+      });
     throwIfAborted(opts.signal);
     extractor = chain.resolveExtractor(index, isCfb ? 'cfb' : 'zip');
     if (!extractor) {
