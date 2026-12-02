@@ -190,6 +190,9 @@ function headsLongParagraph(lines: string[], index: number): boolean {
  */
 function plainSectionTitle(text: string, index: number, lines: string[]): string {
   if (/^[|>]/.test(text)) return ''; // 표의 행 · 인용문
+  // 대괄호로 감싼 줄 — 앱이 요약 끝에 붙이는 표식(`[알림 — …]` · `[... 이하 생략 — …]`)이다. 표식은 줄마다 이어져,
+  // 짧은 표식 아래에 긴 표식이 오면 "긴 문단의 머리" 로 읽혀 구획이 됐다(QA36).
+  if (text.startsWith('[') && text.endsWith(']')) return '';
   // 길이 상한을 먼저 본다 — 목록 밖의 줄은 대부분 문단이라 여기서 끝난다(QA36).
   const title = labelTitle(text);
   if (!isPlainTitle(title)) return '';

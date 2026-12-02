@@ -444,6 +444,18 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
       expect(titles(t)).toEqual(['Real section']);
       expect(t[0]!.children).toEqual([]);
     });
+
+    // QA36: 앱이 요약 끝에 빈 줄 하나를 두고 붙이는 표식(use-summarize)은 줄마다 이어진다 — 첫 표식이 짧고 다음 표식이
+    // 60자를 넘으면 "긴 문단의 머리" 로 읽혀 구획이 됐다. 대괄호로 시작해 대괄호로 끝나는 줄은 구획이 아니다.
+    it.each([
+      ['출력 한도 + 컨텍스트 초과(한)', ['[... 이하 생략 — AI 출력 한도에 도달해 요약이 여기서 잘렸습니다]', '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 요약입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]']],
+      ['범위 + 컨텍스트 초과(한)', ['[알림 — 이 요약은 2-4 페이지만 대상으로 합니다]', '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 요약입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]']],
+      ['범위 + 컨텍스트 초과(영)', ['[Note — this summary covers only pages 2-4]', '[Note — the input exceeded what the model can hold at once, so part of it was dropped while this summary was written. Earlier content or citations may be missing]']],
+    ])('앱이 붙이는 표식: %s', (_name, markers) => {
+      const t = parseSummaryToTree(md('Key concepts:', '*   Active member: A member who borrowed a title[p.2].', '', ...markers));
+      expect(titles(t)).toEqual(['Key concepts']);
+      expect(titles(t[0]!.children)).toEqual(['Active member']);
+    });
   });
 
   describe('라벨이 아닌 항목', () => {
@@ -550,6 +562,15 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
       const t = parseSummaryToTree(md(preamble, '', '- **속도 제한**: 분당 120개[p.2].', '- **인증**: 키가 필요하다[p.1].'));
       expect(titles(t)).toEqual(['속도 제한', '인증']);
       expect(t.map((n) => n.page)).toEqual([2, 1]);
+    });
+
+    it('요약 끝에 앱의 표식이 붙어도 머리말이다 — 표식은 구획을 세지 않는다', () => {
+      const t = parseSummaryToTree(md(
+        '다음은 문서의 핵심 내용입니다:', '', '- **속도 제한**: 분당 120개[p.2].', '- **인증**: 키가 필요하다[p.1].', '',
+        '[알림 — 이 요약은 2-4 페이지만 대상으로 합니다]',
+        '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 요약입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]',
+      ));
+      expect(titles(t)).toEqual(['속도 제한', '인증']);
     });
 
     it('제목 헤딩 하나 아래의 머리말도 같다 — 첫 줄은 헤딩 뒤에서 센다', () => {
