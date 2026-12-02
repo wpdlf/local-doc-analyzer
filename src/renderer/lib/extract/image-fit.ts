@@ -120,7 +120,45 @@ export function probeImage(b: Uint8Array): ImageProbe | null {
     b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 &&
     (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61
   ) {
-    return { mimeType: 'image/gif', width: b[6]! + (b[7]! << 8), height: b[8]! + (b[9]! << 8) };
+    return probeGif(b);
+  }
+  return null;
+}
+
+const le16 = (b: Uint8Array, o: number): number => b[o]! + (b[o + 1]! << 8);
+
+/**
+ * GIF 의 **디코드될 크기** = max(논리 화면, 첫 프레임의 위치 + 크기).
+ *
+ * QA36(Medium): 종전엔 논리 화면 크기(6~9바이트)만 읽었다. Chromium 은 첫 프레임이 화면보다 크면 캔버스를 프레임까지
+ * 넓혀 디코드한다 — Electron 44 실측, 화면 64×64 · 프레임 16000×16000 인 97KB GIF 가 16000×16000 비트맵(렌더러 최대
+ * 1058MB)이 됐다. 화면 크기로 판정하면 픽셀 상한(MAX_IMAGE_PIXELS)이 우회되고, 반대로 화면이 1×1 인 정상 그림은
+ * 스페이서로 오인돼 빠진다. 그래서 전역 색표와 확장 블록(0x21 — 하위 블록 길이로 건너뛴다)을 지나 첫 이미지
+ * 서술자(0x2C)까지 가서 함께 판정한다. 프레임이 없거나(0x3B 를 먼저 만남) 모르는 표지 · 잘린 바이트는 null —
+ * 그릴 수 없는 GIF 이고, 추측한 크기로 디코드하러 가지 않는다. 건너뛰기는 바이트당 한 번이라 선형이다.
+ */
+function probeGif(b: Uint8Array): ImageProbe | null {
+  if (b.length < 13) return null;
+  const screenW = le16(b, 6);
+  const screenH = le16(b, 8);
+  const packed = b[10]!;
+  let o = 13 + (packed & 0x80 ? 3 * (1 << ((packed & 7) + 1)) : 0);
+  while (o < b.length) {
+    const tag = b[o]!;
+    if (tag === 0x2c) {
+      if (o + 9 > b.length) return null;
+      const width = Math.max(screenW, le16(b, o + 1) + le16(b, o + 5));
+      const height = Math.max(screenH, le16(b, o + 3) + le16(b, o + 7));
+      return { mimeType: 'image/gif', width, height };
+    }
+    if (tag !== 0x21) return null; // 0x3B(끝) — 프레임 없음 · 그 밖은 깨진 바이트
+    o += 2; // 표지 + 확장 종류
+    for (;;) {
+      if (o >= b.length) return null;
+      const size = b[o]!;
+      o += 1 + size;
+      if (size === 0) break;
+    }
   }
   return null;
 }
