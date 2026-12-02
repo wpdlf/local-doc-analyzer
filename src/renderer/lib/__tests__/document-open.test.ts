@@ -233,20 +233,23 @@ describe('openDocumentData — 성공 오케스트레이션', () => {
     // 모든 이미지가 MAX_IMAGE_PIXELS 초과로 거절되는 문서(300 DPI 스캔) — 채택 수는 영원히 0.
     const huge = { width: 3000, height: 3000, data: new Uint8ClampedArray(4), kind: 3 };
     const opsPerPage = 40;
-    const getOperatorList = vi.fn(() => Promise.resolve({
+    // QA36: 그림 id 는 pdfjs 처럼 쪽마다 · 그림마다 다르다(img_p{쪽}_{n}). 종전 흉내는 60쪽 전부에 같은 'img_dup' 을
+    // 썼는데, 같은 objId 의 반복 참조는 이제 한 번만 센다(같은 그림이다) — 그러면 이 테스트가 겨누는 "서로 다른
+    // 거절 그림이 계속 나오는 문서" 가 아니게 된다.
+    const getOperatorList = vi.fn((pageNo: number) => Promise.resolve({
       fnArray: new Array(opsPerPage).fill(85),                       // OPS.paintImageXObject
-      argsArray: new Array(opsPerPage).fill(['img_dup']),
+      argsArray: Array.from({ length: opsPerPage }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
     }));
-    const page = {
+    const makePage = (pageNo: number) => ({
       getTextContent: () => Promise.resolve({ items: [{ str: 'A'.repeat(80), transform: [12, 0, 0, 12, 0, 700], width: 100 }] }),
-      getOperatorList,
+      getOperatorList: () => getOperatorList(pageNo),
       objs: { get: (_n: string, cb: (o: unknown) => void) => cb(huge) },
       getViewport: () => ({ width: 600, height: 800 }),
       render: () => ({ promise: Promise.resolve() }),
       cleanup: () => {},
-    };
+    });
     P.getDocument.mockReturnValue({
-      promise: Promise.resolve({ numPages: 60, getPage: vi.fn(() => Promise.resolve(page)), destroy: vi.fn(() => Promise.resolve()) }),
+      promise: Promise.resolve({ numPages: 60, getPage: vi.fn((n: number) => Promise.resolve(makePage(n))), destroy: vi.fn(() => Promise.resolve()) }),
     });
     useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, provider: 'ollama', enableOcrFallback: false, enableImageAnalysis: true } });
 
@@ -282,17 +285,21 @@ describe('openDocumentData — 성공 오케스트레이션', () => {
     g.OffscreenCanvas = FakeOffscreenCanvas; g.ImageData = FakeImageData;
     const setNotice = vi.spyOn(useAppStore.getState(), 'setNotice');
     try {
-      const page = {
+      // QA36: 그림 id 는 쪽마다 · 그림마다 다르다(img_p{쪽}_{n}) — 같은 objId 반복은 이제 한 그림으로 센다.
+      const makePage = (pageNo: number) => ({
         getTextContent: () => Promise.resolve({ items: [{ str: 'A'.repeat(80), transform: [12, 0, 0, 12, 0, 700], width: 100 }] }),
-        getOperatorList: vi.fn(() => Promise.resolve({ fnArray: new Array(20).fill(85), argsArray: new Array(20).fill(['img']) })),
+        getOperatorList: vi.fn(() => Promise.resolve({
+          fnArray: new Array(20).fill(85),
+          argsArray: Array.from({ length: 20 }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
+        })),
         objs: { get: (_n: string, cb: (o: unknown) => void) => cb(fakeImage) },
         getViewport: () => ({ width: 600, height: 800 }),
         render: () => ({ promise: Promise.resolve() }),
         cleanup: () => {},
-      };
+      });
       // 10페이지 × 페이지당 10장(MAX_IMAGES_PER_PAGE) = 100 신규 > 50 예산
       P.getDocument.mockReturnValue({
-        promise: Promise.resolve({ numPages: 10, getPage: vi.fn(() => Promise.resolve(page)), destroy: vi.fn(() => Promise.resolve()) }),
+        promise: Promise.resolve({ numPages: 10, getPage: vi.fn((n: number) => Promise.resolve(makePage(n))), destroy: vi.fn(() => Promise.resolve()) }),
       });
       useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, provider: 'ollama', enableOcrFallback: false, enableImageAnalysis: true, uiLanguage: 'ko' }, notice: null });
 
