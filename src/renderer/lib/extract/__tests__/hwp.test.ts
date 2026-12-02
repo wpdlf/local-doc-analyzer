@@ -15,6 +15,7 @@ const indexOf = (spec: HwpSpec) => openCfb(toArrayBuffer(buildHwp(spec).bytes));
 const extract = (spec: HwpSpec, opts: ExtractOptions = { extractImages: false }) => x.extract(indexOf(spec), opts);
 const failCode = (p: Promise<unknown>) => p.then(() => 'no-throw', (e) => String((e as { code?: string }).code));
 const LIST = { tag: T.LIST_HEADER, data: new Uint8Array(34) };
+const poke32 = (bytes: Uint8Array, off: number, v: number) => new DataView(bytes.buffer, bytes.byteOffset).setUint32(off, v >>> 0, true);
 
 describe('sniff', () => {
   it('FileHeader 서명이 있는 CFB 만 고른다 — 암호 걸린 OOXML(CFB)·다른 서명은 아니다', () => {
@@ -176,6 +177,15 @@ describe('그림', () => {
       sections: [[para(['a', picture(1), picture(2), picture(3)])]],
     }, { extractImages: true });
     expect(doc.images.map((i) => i.base64)).toEqual(['b1']);
+  });
+
+  it('그림 스트림 읽기(CFB 체인)가 깨져도 그 그림만 건너뛴다 — 본문을 다 읽고 문서 전체를 버리지 않는다 (QA36)', async () => {
+    // 설계 §3.4: 그림 하나 실패 → 그 그림만. 읽기(index.bytes)가 try 밖이라 이미지 분석 ON 이면 "손상된 파일" 이었다.
+    const layout = buildHwp({ bins: [bin(1), bin(2)], sections: [[para(['a', picture(1), picture(2)])]] });
+    poke32(layout.bytes, layout.entryOffset('BinData/BIN0001.jpg') + 116, 0x00ffffff);
+    const doc = await x.extract(openCfb(toArrayBuffer(layout.bytes)), { extractImages: true });
+    expect(doc.units).toEqual(['a']);
+    expect(doc.images.map((i) => i.base64)).toEqual(['b2']);
   });
 
   it('extractImages=false 면 그림을 풀지도 않는다', async () => {

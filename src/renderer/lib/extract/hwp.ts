@@ -363,7 +363,15 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
         has: (name) => index.has(name),
         text: () => null,
         bytes: (name) => {
-          const raw = index.bytes(name);
+          let raw: Uint8Array | null;
+          try {
+            raw = index.bytes(name);
+          } catch (err) {
+            // 그림 스트림의 CFB 체인이 깨졌으면 그 그림만 건너뛴다(설계 §3.4) — QA36: 읽기가 try 밖이라 본문을 다
+            // 읽고도 이미지 분석 ON 이면 문서 전체가 DOC_CORRUPT 였다. 손상이 아닌 오류는 그대로 던진다.
+            if ((err as { code?: unknown }).code === 'DOC_CORRUPT') return null;
+            throw err;
+          }
           if (!raw) return raw;
           // 그림도 같은 예산이다(읽은 바이트 + 푼 바이트) — DOC_TOO_LARGE 는 그림 하나 건너뛰기가 아니라 문서 전체 거절이다.
           chargeRead(raw, budget);
