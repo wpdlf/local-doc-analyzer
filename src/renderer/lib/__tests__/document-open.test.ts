@@ -872,6 +872,23 @@ describe('cancelDocumentParse', () => {
   it('진행 중 파싱이 없으면 안전하게 no-op', () => {
     expect(() => cancelDocumentParse()).not.toThrow();
   });
+
+  // QA36(Low): 마지막 쪽 처리 중에 취소하면 parsePdf 가 정상 반환할 수 있다 — 종전 openDocumentData 는 supersede 만
+  // 확인해 취소한 문서를 그대로 열었다(취소 버튼을 눌렀는데 문서가 열린다).
+  it('마지막 쪽 처리 중에 취소하면 parsePdf 가 정상 반환해도 문서를 열지 않는다', async () => {
+    const pdf = P.fakePdf(2, GOOD_ITEMS);
+    const pages = [await pdf.getPage(), await pdf.getPage()];
+    const last = pages[1]!;
+    const lastText = last.getTextContent;
+    last.getTextContent = () => { cancelDocumentParse(); return lastText(); };
+    const getPage = vi.fn((n: number) => Promise.resolve(pages[n - 1]!));
+    P.getDocument.mockReturnValue({ promise: Promise.resolve({ ...pdf, getPage }) });
+    await openDocumentData(pdfBuf(), 'a.pdf', '/d/a.pdf');
+    const s = useAppStore.getState();
+    expect(s.document, '취소했는데 문서가 열렸다').toBeNull();
+    expect(s.error).toBeNull();
+    expect(s.isParsing).toBe(false);
+  });
 });
 
 // Task10 리뷰 라운드2(항목2): "나열하면 형제가 빠진다"가 이 계획에서 세 번째로 재현됐다

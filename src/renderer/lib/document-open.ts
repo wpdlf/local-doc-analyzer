@@ -376,13 +376,15 @@ export async function openDocumentData(
     if (!extractImagesEnabled) doc.imagesSkipped = true;
     // abort-replace 로 우리가 초과(supersede)된 경우, 성공한 파싱 결과를 store 에 반영하지 않는다.
     // 그렇지 않으면 오래된 문서가 새 문서를 덮어쓰는 경쟁 조건이 발생.
-    if (activeParseController !== controller) return;
+    // QA36(Low): 사용자 취소(cancelDocumentParse)도 같다 — 파서 · 추출기가 마지막 단위를 끝낸 뒤라 signal 을
+    // 다시 보지 않고 정상 반환하면, supersede 만 보던 종전 코드는 취소한 문서를 그대로 열었다.
+    if (activeParseController !== controller || controller.signal.aborted) return;
     // multi-doc Phase 1: 새 문서로 교체하기 전에 이전 문서의 미저장 tail 을 flush.
     // 자동 영속화는 1.5s 디바운스라, 로드 직후 다른 문서로 갈아타면(연속 드롭/빠른 탭 작업)
     // 이전 세션이 디스크에 없어 탭 전환 fallback·최근 문서 복원이 실패했다.
     if (useAppStore.getState().document) {
       try { await persistCurrentSession(); } catch { /* best-effort */ }
-      if (activeParseController !== controller) return; // flush 중 supersede 재확인
+      if (activeParseController !== controller || controller.signal.aborted) return; // flush 중 supersede · 취소 재확인
     }
     // 새 문서로 교체되므로 이전 문서의 요약/Q&A/진행률 상태를 모두 초기화
     // (드롭/Ctrl+O로 덮어쓸 때 이전 문서의 summaryStream·qaMessages가 새 문서의 헤더와
