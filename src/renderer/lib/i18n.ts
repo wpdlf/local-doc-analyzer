@@ -110,6 +110,9 @@ export const _translations = {
   'summary.partialRecoverAction': { ko: '생성된 부분까지 저장', en: 'Save what was generated' },
   'summary.partialMarker': { ko: '[... 이하 생략 — 요약이 중단되어 여기까지만 저장되었습니다]', en: '[... truncated — the summary was interrupted, so only this much was saved]' },
   'summary.outputLimitMarker': { ko: '[... 이하 생략 — AI 출력 한도에 도달해 요약이 여기서 잘렸습니다]', en: '[... truncated — the summary hit the AI output limit and was cut off here]' },
+  // QA36(R-4): 본문 토큰 뒤 프로바이더의 안전 필터·인용 거부로 멈춘 응답(main 의 ai:done `blocked`).
+  // 위 출력 한도와 원인이 달라(다시 생성해도 같은 자리에서 멈출 수 있다) 문구를 따로 둔다. 같은 자리·형식.
+  'summary.blockedMarker': { ko: '[... 이하 생략 — AI 프로바이더의 안전 필터로 응답이 중간에 멈췄습니다]', en: '[... truncated — the response was stopped partway by the AI provider’s safety filter]' },
   // QA32(B·C): **입력** 절단 표식. 위 둘은 출력이 잘린 경우인데, 문서 앞부분만 보고 만든
   // 산출물에는 표식이 없어 저장본이 "이 문서의 요약" 으로 보였다. 같은 자리·형식(본문 말미
   // 대괄호 한 줄)을 쓰는 이유도 같다 — 세션에서 다시 연 요약에는 UI 상태가 남지 않는다.

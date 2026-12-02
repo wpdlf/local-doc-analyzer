@@ -1188,6 +1188,8 @@ export function useSummarize() {
           // 같은 규약(본문 말미 대괄호 한 줄)으로 통일하고, 복수일 수 있으므로 목록으로 모은다.
           const markers: string[] = [];
           if (runClient.lastTruncated) markers.push(t('summary.outputLimitMarker'));
+          // QA36(R-4): 본문 뒤 안전 필터·인용 거부로 멈춘 응답 — main 이 ai:done 의 `blocked` 로 알린다.
+          if (runClient.lastBlocked) markers.push(t('summary.blockedMarker'));
           if (isPartialRange && pageRange) {
             // QA35: 문서 단위로 쓴다 — 이 줄은 저장본에 남으므로 슬라이드 덱에 "페이지" 가 박히면
             // 재오픈·교차 요약 모두 번호 체계를 잘못 읽는다(formatUnitRange 는 'p.' 를 쓰지 않는다).

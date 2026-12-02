@@ -269,6 +269,26 @@ describe('useSummarize — 전체 요약', () => {
     }
   });
 
+  // QA36(R-4): 본문 토큰 뒤 안전 필터·인용 거부로 멈춘 응답(main 이 ai:done 의 blocked 로 알린다)이
+  // 완성본으로 저장되고 있었다. 출력 상한 절단과 원인·회복 수단이 달라 표식도 따로 단다.
+  it('본문 뒤 안전 필터 정지 → 원인에 맞는 표식과 함께 미완성으로 저장된다', async () => {
+    M.blocked = true;
+    await runSummarize();
+    const st = useAppStore.getState();
+    expect(st.summary?.content).toContain('핵심 요약');
+    expect(st.summary?.content).toContain(t('summary.blockedMarker'));
+    expect(st.summaryStream).toContain(t('summary.blockedMarker'));
+    expect(st.summary?.content).not.toContain(t('summary.outputLimitMarker'));
+    for (const lang of ['ko', 'en'] as const) {
+      useAppStore.setState((s) => ({ settings: { ...s.settings, uiLanguage: lang } }));
+      const marker = t('summary.blockedMarker');
+      expect(marker, `${lang}: 미정의 키`).not.toBe('blockedMarker');
+      expect(marker.startsWith('[') && marker.endsWith(']'), `${lang}: 본문 말미 대괄호 한 줄 규약`).toBe(true);
+      expect(marker).not.toContain('\n');
+      expect(parseCitations(marker).some((seg) => seg.type === 'citation')).toBe(false);
+    }
+  });
+
   it('정상 완주 → 입력 절단 마커가 붙지 않는다', async () => {
     await runSummarize();
     const content = useAppStore.getState().summary?.content ?? '';
