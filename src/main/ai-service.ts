@@ -2091,7 +2091,7 @@ ${text}`,
 
 const PROMPTS_JA: LangPrompts = {
   full: (text) => `あなたは文書の分析・要約の専門家です。
-回答は必ず全て日本語で書いてください。原文が韓国語や英語であっても、全ての出力は日本語でなければなりません。
+回答は必ず全て日本語で書いてください。原文が英語や他の言語であっても、全ての出力は日本語でなければなりません。
 
 以下の文書を分析し、構造的に要約してください。
 
@@ -2171,7 +2171,7 @@ ${text}`,
 
 const PROMPTS_ZH: LangPrompts = {
   full: (text) => `你是文档分析和总结的专家。
-你必须用中文撰写全部回答。即使原文是韩语、英语或其他语言，所有输出必须100%使用中文。
+你必须用中文撰写全部回答。即使原文是英语或其他语言，所有输出必须100%使用中文。
 
 请分析并结构化总结以下文档。
 
@@ -2410,6 +2410,52 @@ const CITATION_RULES: Record<string, string> = {
 Example: "Memory leaks occur due to missing backpressure[p.12]. The fix is response.pipe(file)[p.13]."`,
 };
 
+/**
+ * 요약 언어 지시의 **두 번째 자리** — 프롬프트 맨 끝(user 섹션, 문서 뒤)에 그 언어로 한 줄 (QA36).
+ *
+ * 언어 지시는 system 섹션 첫머리에만 있었고 그 뒤로 인용 규칙 · 문서 본문(수천 자)이 이어진다. 요약
+ * 언어를 일본어 · 중국어로 고른 gemma4:e2b 사용자는 본문을 **한국어로** 받았다(각 3/3 — 영어 원문인데도).
+ * 실측(QA36, gemma4:e2b, 같은 프롬프트 3회씩, think:false):
+ *   - zh: 언어 줄의 "即使原文是韩语…" 의 **한국어 언급이 방아쇠**였다 — 빼면 3/3 정상, 그것만 남기면 3/3 재현.
+ *     그래서 ja · zh 언어 줄에서 한국어 언급을 지웠다(PROMPTS_JA · PROMPTS_ZH 의 full).
+ *   - ja: 한국어 언급과 무관하게, 지시가 system 에만 있으면 첫 항목 뒤에 한국어로 넘어갔다.
+ *   - 문서 **뒤**에 그 언어로 한 줄 더 두면 ja · zh 모두 3/3 정상(통합 단계 포함). 영어 한 줄도 효과가 있었다.
+ * think:false 가 악화 요인이지만 그것은 속도를 위해 내린 결정이라 그대로 둔다(ollamaThinkOption 주석).
+ *
+ * ko 는 달지 않는다 — 결함이 없었고, 앱의 기본 경로라 프롬프트를 바꿀 이유가 없다. auto("원문 언어로")도
+ * 특정 언어를 지시할 수 없으므로 달지 않는다. 키는 요청 타입이다(무엇을 그 언어로 쓰라는지가 다르다).
+ * 커스텀 템플릿은 언어 지시가 **아예 없었다** — 사용자 프롬프트가 무엇을 하라는지 모르므로 "출력 전부" 로 쓴다.
+ */
+const OUTPUT_LANGUAGE_TAIL: Record<string, Record<'full' | 'chapter' | 'keywords' | 'qa' | 'custom', string>> = {
+  en: {
+    full: 'Write the entire summary of the document above in English.',
+    chapter: 'Write the entire summary of the section above in English.',
+    keywords: 'Write the entire keyword table for the document above in English.',
+    qa: 'Write the entire answer to the question above in English.',
+    custom: 'Write your entire response in English.',
+  },
+  ja: {
+    full: '以上の文書の要約を、全て日本語で書いてください。',
+    chapter: '以上のセクションの要約を、全て日本語で書いてください。',
+    keywords: '以上の文書のキーワード表を、全て日本語で書いてください。',
+    qa: '以上の質問への回答を、全て日本語で書いてください。',
+    custom: '出力は全て日本語で書いてください。',
+  },
+  zh: {
+    full: '请用中文撰写以上文档的全部总结。',
+    chapter: '请用中文撰写以上部分的全部总结。',
+    keywords: '请用中文撰写以上文档的全部关键词表格。',
+    qa: '请用中文撰写对以上问题的全部回答。',
+    custom: '请用中文撰写全部输出。',
+  },
+};
+
+/** 프롬프트 끝에 그 언어의 지시 한 줄을 붙인다(해당 없는 언어는 그대로). 형식은 QA36 실측 그대로다. */
+function withOutputLanguageTail(prompt: string, type: keyof typeof OUTPUT_LANGUAGE_TAIL['en'], lang: string): string {
+  const line = OUTPUT_LANGUAGE_TAIL[lang]?.[type];
+  return line ? `${prompt}\n\n---\n${line}` : prompt;
+}
+
 export function buildPrompt(text: string, type: 'full' | 'chapter' | 'keywords' | 'qa' | 'custom', language?: string, customPrompt?: string): string {
   const lang = language || 'ko';
   // 커스텀 요약 템플릿: 사용자 프롬프트를 시스템 지시로, 문서 텍스트를 유저 섹션으로 구성한다.
@@ -2419,19 +2465,22 @@ export function buildPrompt(text: string, type: 'full' | 'chapter' | 'keywords' 
     const template = (customPrompt || '').trim();
     if (!template) throw new Error('Custom summary template prompt is empty');
     const citationRule = CITATION_RULES[lang] || CITATION_RULES['ko'];
-    return `${template}\n\n${citationRule}\n\n---\n\n${text}`;
+    return withOutputLanguageTail(`${template}\n\n${citationRule}\n\n---\n\n${text}`, type, lang);
   }
   // noUncheckedIndexedAccess: dictionary 인덱싱 fallback. LANG_PROMPTS['ko'] 는 const 정의로 보장됨.
   const prompts = LANG_PROMPTS[lang] || LANG_PROMPTS['ko'] || LANG_PROMPTS.ko;
   if (!prompts) throw new Error(`No prompts for language: ${lang}`);
   const raw = prompts[type](text);
   // keywords 타입은 테이블 포맷이라 인용 규칙을 주입하지 않는다.
-  if (type === 'keywords') return raw;
+  if (type === 'keywords') return withOutputLanguageTail(raw, type, lang);
   const citationRule = CITATION_RULES[lang] || CITATION_RULES['ko'];
   // 기존 템플릿은 시스템/유저를 `---\n\n` 구분자로 분리 (splitPrompt 참조).
   // 이 구분자 바로 앞에 인용 규칙을 삽입하여 시스템 섹션 말미에 붙인다.
   const separator = '\n\n---\n\n';
   const idx = raw.indexOf(separator);
-  if (idx === -1) return raw;
-  return raw.slice(0, idx) + '\n\n' + citationRule + separator + raw.slice(idx + separator.length);
+  if (idx === -1) return withOutputLanguageTail(raw, type, lang);
+  return withOutputLanguageTail(
+    raw.slice(0, idx) + '\n\n' + citationRule + separator + raw.slice(idx + separator.length),
+    type, lang,
+  );
 }
