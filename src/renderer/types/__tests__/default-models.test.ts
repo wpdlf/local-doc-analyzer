@@ -9,6 +9,7 @@ import {
   matchesModel,
   missingInitialModels,
   legacyModelToKeep,
+  installedDefaultInsteadOf,
 } from '../index';
 
 // 기본 모델을 gemma3 → gemma4:e2b 로 바꾸면서 세운 규칙.
@@ -98,5 +99,37 @@ describe('legacyModelToKeep — 기존 설치는 쓰던 모델을 그대로 쓴�
     expect(legacyModelToKeep('gemma4:e2b', [])).toBeNull();
     expect(legacyModelToKeep('gemma4:e2b', ['llama3.2:latest'])).toBeNull();
     expect(legacyModelToKeep('gemma4:e2b', ['gemma3n:e4b'])).toBeNull();
+  });
+});
+
+// QA36: 설정을 한 번이라도 저장한 기존 사용자(model 'gemma3' 이 settings.json 에 있다)가 Ollama 를 다시 깔거나
+// 모델을 지우면, 설치 마법사는 새 기본 모델을 받는데 설정은 'gemma3' 그대로라 첫 요약이 "모델 미설치" 로 실패했다.
+// legacyModelToKeep 은 저장값이 새 기본값일 때만 보므로 이 경우를 못 본다.
+describe('installedDefaultInsteadOf — 설정의 모델이 깔려 있지 않을 때 대신 쓸 기본 모델', () => {
+  it('설정의 모델이 없고 새 기본 모델이 있으면 새 기본 모델', () => {
+    expect(installedDefaultInsteadOf('gemma3', ['gemma4:e2b', 'nomic-embed-text:latest'])).toBe(DEFAULT_OLLAMA_MODEL);
+    expect(installedDefaultInsteadOf('exaone3.5', ['gemma4:e2b'])).toBe(DEFAULT_OLLAMA_MODEL);
+  });
+
+  it('설정의 모델이 깔려 있으면 null — gemma3 이 깔린 기존 사용자는 그대로 둔다(v1.13.0 결정)', () => {
+    expect(installedDefaultInsteadOf('gemma3', ['gemma3:latest', 'gemma4:e2b', 'nomic-embed-text:latest'])).toBeNull();
+    expect(installedDefaultInsteadOf('exaone3.5', ['exaone3.5:latest', 'gemma4:e2b'])).toBeNull();
+    expect(installedDefaultInsteadOf('gemma4:e2b', ['gemma4:e2b'])).toBeNull();
+  });
+
+  it('새 기본 모델이 없으면 깔려 있는 종전 기본 모델 — legacyModelToKeep 과 같은 이름 규칙', () => {
+    expect(installedDefaultInsteadOf('exaone3.5', ['gemma3:latest', 'nomic-embed-text:latest'])).toBe(LEGACY_DEFAULT_OLLAMA_MODEL);
+    expect(installedDefaultInsteadOf('exaone3.5', ['gemma3:4b'])).toBe('gemma3:4b');
+    expect(installedDefaultInsteadOf('gemma4:e2b', ['gemma3:latest'])).toBe(legacyModelToKeep('gemma4:e2b', ['gemma3:latest']));
+  });
+
+  it('대신할 기본 모델이 없으면 null — 아무 모델로나 바꾸지 않는다', () => {
+    expect(installedDefaultInsteadOf('gemma3', ['nomic-embed-text:latest'])).toBeNull();
+    expect(installedDefaultInsteadOf('gemma3', ['llama3.2:latest', 'gemma3n:e4b'])).toBeNull();
+    expect(installedDefaultInsteadOf('gemma3', [])).toBeNull();
+  });
+
+  it('콜론 경계로 판정한다 — gemma3n 은 gemma3 이 아니다', () => {
+    expect(installedDefaultInsteadOf('gemma3', ['gemma3n:e4b', 'gemma4:e2b'])).toBe(DEFAULT_OLLAMA_MODEL);
   });
 });

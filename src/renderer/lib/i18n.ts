@@ -520,6 +520,8 @@ export const _translations = {
   'setup.autoInstall': { ko: '아래 항목이 자동으로 설치됩니다:', en: 'The following will be installed automatically:' },
   'setup.start': { ko: '설정 시작', en: 'Start setup' },
   'setup.done': { ko: '모든 설정이 완료되었습니다!', en: 'Setup complete!' },
+  // QA36: 설정의 모델이 깔려 있지 않아 마법사가 설치된 기본 모델로 바꿨을 때(installedDefaultInsteadOf)
+  'setup.modelSwitched': { ko: "설정의 모델 '{from}' 이(가) 설치돼 있지 않아 '{to}' 로 바꿨습니다. 다른 모델은 설정에서 고를 수 있습니다.", en: "The model in your settings ('{from}') is not installed, so it was switched to '{to}'. You can pick another model in Settings." },
   'setup.otherProvider': { ko: '다른 AI Provider 사용', en: 'Use other AI Provider' },
   'setup.statusPending': { ko: '대기 중', en: 'pending' },
   'setup.statusRunning': { ko: '진행 중', en: 'in progress' },

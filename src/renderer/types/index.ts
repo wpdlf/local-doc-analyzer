@@ -354,6 +354,20 @@ export function legacyModelToKeep(settingsModel: string, installed: readonly str
   return installed.find((m) => matchesModel(m, legacy)) ?? null;
 }
 
+/**
+ * 설정의 모델이 깔려 있지 않으면 대신 쓸 기본 모델의 이름 — 새 기본 모델, 없으면 깔린 종전 기본 모델. 아니면 null.
+ *
+ * QA36: 설정을 한 번이라도 저장한 기존 사용자(settings.json 에 'gemma3')가 Ollama 를 다시 깔거나 모델을 지우면
+ * 설치 마법사는 새 기본 모델을 받는데, `legacyModelToKeep` 은 저장값이 새 기본값일 때만 보므로 설정이 'gemma3'
+ * 그대로 남아 첫 요약이 "모델 미설치" 로 실패했다. 설정의 모델이 깔려 있으면 손대지 않는다 — gemma3 이 깔린
+ * 기존 사용자는 그대로 쓴다(v1.13.0 결정). 기본 모델이 하나도 없으면 아무 모델로나 바꾸지 않는다.
+ */
+export function installedDefaultInsteadOf(settingsModel: string, installed: readonly string[]): string | null {
+  if (installed.some((m) => matchesModel(m, settingsModel))) return null;
+  if (installed.some((m) => matchesModel(m, DEFAULT_OLLAMA_MODEL))) return DEFAULT_OLLAMA_MODEL;
+  return legacyModelToKeep(DEFAULT_OLLAMA_MODEL, installed);
+}
+
 // 첫 설치 마법사에서 선택 설치로 제공하는 한국어 특화 모델.
 // 미설치 시에도 설정 → 모델 관리에서 언제든 추가 가능.
 export const OPTIONAL_KOREAN_MODEL = 'exaone3.5';

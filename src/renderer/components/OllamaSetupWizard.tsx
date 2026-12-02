@@ -3,7 +3,7 @@ import { useAppStore } from '../lib/store';
 import { useT, t as translate, translateMainProgress, translateMainError } from '../lib/i18n';
 import type { MainProgressEvent } from '../lib/i18n';
 import type { AppErrorCode } from '../types';
-import { INITIAL_INSTALL_MODELS, OPTIONAL_KOREAN_MODEL, missingInitialModels } from '../types';
+import { INITIAL_INSTALL_MODELS, OPTIONAL_KOREAN_MODEL, missingInitialModels, installedDefaultInsteadOf } from '../types';
 import { keepLegacyDefaultModel } from '../lib/default-model';
 
 type SetupStep = 'welcome' | 'progress' | 'done' | 'error';
@@ -21,6 +21,7 @@ export function OllamaSetupWizard() {
   const setOllamaStatus = useAppStore((s) => s.setOllamaStatus);
   const setView = useAppStore((s) => s.setView);
   const setError = useAppStore((s) => s.setError);
+  const setNotice = useAppStore((s) => s.setNotice);
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const t = useT();
@@ -108,6 +109,17 @@ export function OllamaSetupWizard() {
 
   const updateItem = (index: number, status: SetupItemStatus) => {
     setItemStatuses((prev) => prev.map((s, i) => (i === index ? status : s)));
+  };
+
+  /** 설정의 모델이 깔려 있지 않으면 설치된 기본 모델로 바꿔 저장하고, 바꾸기 전 이름을 돌려준다. 아니면 null. */
+  const switchToInstalledDefault = (installed: readonly string[]): string | null => {
+    const { settings: current, settingsLoadFailed } = useAppStore.getState();
+    // keepLegacyDefaultModel 과 같은 가드 — 읽지 못한 설정의 스토어 값은 사용자의 설정이 아니다(저장도 봉인돼 있다).
+    if (settingsLoadFailed || current.provider !== 'ollama') return null;
+    const instead = installedDefaultInsteadOf(current.model, installed);
+    if (!instead) return null;
+    updateSettings({ ...current, model: instead });
+    return current.model;
   };
 
   const handleError = (code: AppErrorCode, msg: string) => {
@@ -215,10 +227,19 @@ export function OllamaSetupWizard() {
       // 새 기본 모델을 건너뛴 기기(위 stillMissing)는 설정도 쓰던 모델로 맞춘다 — 안 맞추면 설치는
       // "완료" 인데 첫 요약이 깔리지 않은 모델을 찾아 실패한다.
       keepLegacyDefaultModel(finalStatus.models);
+      // QA36: 설정의 모델이 아예 깔려 있지 않으면(저장해 둔 'gemma3' 을 지운 뒤 다시 설치한 경우 등) 설치된 기본
+      // 모델로 맞추고 알린다 — 위 고정은 설정이 새 기본값일 때만 본다. 판정은 installedDefaultInsteadOf(types).
+      const switchedFrom = switchToInstalledDefault(finalStatus.models);
       setError(null);
       setStep('done');
 
-      doneTimerRef.current = setTimeout(() => setView('main'), 1500);
+      doneTimerRef.current = setTimeout(() => {
+        setView('main');
+        // 마법사 화면에는 알림 띠가 없다 — 본 화면으로 넘어갈 때 띄운다.
+        if (switchedFrom) {
+          setNotice({ message: translate('setup.modelSwitched', { from: switchedFrom, to: useAppStore.getState().settings.model }) });
+        }
+      }, 1500);
     } catch (err) {
       if (cancelledRef.current) return;
       handleError(

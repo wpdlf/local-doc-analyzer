@@ -211,6 +211,62 @@ describe('OllamaSetupWizard 선택 설치', () => {
     expect(useAppStore.getState().settings.model).toBe('gemma3');
   });
 
+  // QA36: 설정을 저장한 적 있는 기존 사용자(model 'gemma3')가 Ollama 를 다시 깔거나 모델을 지우면, 마법사는 새 기본
+  // 모델을 받는데 설정은 'gemma3' 그대로 남아 첫 요약이 "모델 'gemma3' 미설치" 로 실패했다.
+  describe('설정의 모델이 깔려 있지 않은 채 설치가 끝나면', () => {
+    afterEach(() => {
+      useAppStore.setState({ notice: null, settingsLoadFailed: false });
+    });
+
+    it('설치된 기본 모델로 맞추고, 바꿨다고 알린다', async () => {
+      useAppStore.setState((s) => ({ settings: { ...s.settings, provider: 'ollama' as const, model: 'gemma3' }, view: 'setup' as const }));
+      const user = userEvent.setup();
+      render(<OllamaSetupWizard />);
+
+      await user.click(screen.getByText(t('setup.start')));
+
+      await waitFor(() => expect(screen.getByText(t('setup.done'))).toBeTruthy());
+      expect(ollamaMock.pullModel).toHaveBeenCalledWith(DEFAULT_OLLAMA_MODEL);
+      expect(useAppStore.getState().settings.model).toBe(DEFAULT_OLLAMA_MODEL);
+      // 안내는 본 화면으로 넘어갈 때 — 마법사 화면에는 알림 띠가 없다
+      await waitFor(() => expect(useAppStore.getState().view).toBe('main'), { timeout: 3000 });
+      const message = useAppStore.getState().notice?.message ?? '';
+      expect(message).toBe(t('setup.modelSwitched', { from: 'gemma3', to: DEFAULT_OLLAMA_MODEL }));
+      expect(message).toContain('gemma3');
+      expect(message).toContain(DEFAULT_OLLAMA_MODEL);
+    });
+
+    it('gemma3 이 깔린 기존 사용자는 그대로 둔다 — 알림도 없다', async () => {
+      useAppStore.setState((s) => ({ settings: { ...s.settings, provider: 'ollama' as const, model: 'gemma3' }, view: 'setup' as const }));
+      ollamaMock.listModels.mockReset();
+      ollamaMock.listModels.mockResolvedValue(['gemma3:latest', 'nomic-embed-text:latest']);
+      ollamaMock.getStatus.mockResolvedValue({ installed: true, running: true, models: ['gemma3:latest', 'nomic-embed-text:latest'] });
+      const user = userEvent.setup();
+      render(<OllamaSetupWizard />);
+
+      await user.click(screen.getByText(t('setup.start')));
+
+      await waitFor(() => expect(useAppStore.getState().view).toBe('main'), { timeout: 3000 });
+      expect(ollamaMock.pullModel).not.toHaveBeenCalled();
+      expect(useAppStore.getState().settings.model).toBe('gemma3');
+      expect(useAppStore.getState().notice).toBeNull();
+    });
+
+    it('설정을 읽지 못한 기동이면 바꾸지 않는다 — 스토어의 값은 사용자의 설정이 아니다', async () => {
+      useAppStore.setState((s) => ({
+        settings: { ...s.settings, provider: 'ollama' as const, model: 'gemma3' }, settingsLoadFailed: true, view: 'setup' as const,
+      }));
+      const user = userEvent.setup();
+      render(<OllamaSetupWizard />);
+
+      await user.click(screen.getByText(t('setup.start')));
+
+      await waitFor(() => expect(useAppStore.getState().view).toBe('main'), { timeout: 3000 });
+      expect(useAppStore.getState().settings.model).toBe('gemma3');
+      expect(useAppStore.getState().notice).toBeNull();
+    });
+  });
+
   it('새 기기: 설치가 끝나도 설정의 모델은 기본 모델 그대로다', async () => {
     const user = userEvent.setup();
     render(<OllamaSetupWizard />);
