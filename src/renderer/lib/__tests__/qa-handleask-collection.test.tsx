@@ -13,14 +13,24 @@ import { renderHook, act, cleanup } from '@testing-library/react';
 const M = vi.hoisted(() => ({
   prompt: '', empty: false, onToken: null as null | (() => void),
   throwAfter: null as number | null,
+  // QA36(R-2): 검증이 문장을 볼 수 있을 만큼 긴 초안(지정 시 이것 한 토큰만 낸다) · 보낸 프롬프트 전부.
+  draft: null as string | null,
+  prompts: [] as string[],
+  // QA36(R-5): run 단위 절단·차단 플래그(실제 AiClient 의 게터와 같은 모양).
+  truncated: false, inputTruncated: false, blocked: false,
 }));
 vi.mock('../ai-client', () => ({
   AiClient: class {
+    get lastTruncated() { return M.truncated; }
+    get lastInputTruncated() { return M.inputTruncated; }
+    get lastBlocked() { return M.blocked; }
     prepareSummarize() { return 'req-1'; }
     // eslint-disable-next-line require-yield
     async *summarize(prompt: string) {
       M.prompt = prompt;
+      M.prompts.push(prompt);
       if (M.empty) return;
+      if (M.draft !== null) { yield M.draft; return; }
       if (M.throwAfter === 0) throw new Error('스트림 중단');
       yield '답변';
       if (M.throwAfter === 1) throw new Error('스트림 중단');
@@ -104,6 +114,11 @@ beforeEach(() => {
   M.empty = false;
   M.onToken = null;
   M.throwAfter = null;
+  M.draft = null;
+  M.prompts = [];
+  M.truncated = false;
+  M.inputTruncated = false;
+  M.blocked = false;
   mockEmbed.mockResolvedValue({ success: true, embeddings: [[1, 0, 0]], model: MODEL });
   mockSessionList.mockResolvedValue([manifestEntry('b'.repeat(64), MODEL, 3)]);
   mockSessionLoad.mockResolvedValue(betaBlob());
@@ -166,6 +181,32 @@ describe('handleAsk — 중단된 요청이 검증 스피너를 켜 두지 않�
     await act(async () => { await result.current.handleAsk('중단될 질문'); });
 
     expect(useAppStore.getState().qaVerifying, '중단된 요청이 검증 스피너를 켜 두었다').toBe(false);
+  });
+});
+
+// QA36(R-2): 다듬기 프롬프트가 요약 언어를 받는가 — buildRefinePrompt 순수 테스트만으로는 handleAsk 가
+// 언어를 넘기지 않아도 전부 초록이다(이 저장소가 반복해 겪은 "배선 무보호").
+describe('handleAsk — 답변 다듬기는 요약 언어로 지시한다 (QA36 R-2)', () => {
+  it('요약 언어가 zh 면 다듬기 지시 블록에 한국어가 없다', async () => {
+    seed(false);
+    useAppStore.setState({
+      settings: { ...useAppStore.getState().settings, enableAnswerVerification: true, summaryLanguage: 'zh' },
+    });
+    const DRAFT = '无收益水比例从百分之十九点二降至百分之十五点七，这一变化非常显著。合作社认为声学检漏技术发现了大量隐蔽漏点。';
+    M.draft = DRAFT;
+    // 모든 임베딩이 인덱스와 직교 → 질문 검색은 키워드 폴백, 초안 문장은 전부 약문장 → 다듬기 실행.
+    mockEmbed.mockImplementation(async (texts: string[]) => ({
+      success: true, embeddings: texts.map(() => [0, 1, 0]), model: MODEL,
+    }));
+
+    const { result } = renderHook(() => useQa());
+    await act(async () => { await result.current.handleAsk('无收益水比例下降了多少？'); });
+
+    expect(M.prompts, '다듬기 단계가 실행되지 않았다(픽스처 점검)').toHaveLength(2);
+    const refine = M.prompts[1]!;
+    const instruction = refine.slice(refine.lastIndexOf(DRAFT) + DRAFT.length);
+    expect(instruction, '다듬기 지시가 한국어다 — 작은 모델이 답을 한국어로 바꾼다').not.toMatch(/[가-힣]/);
+    expect(instruction).toMatch(/中文/);
   });
 });
 
