@@ -15,7 +15,7 @@ import { fitImage, type ImageFitter } from './image-fit';
 import { collectImages, throwIfAborted, yieldToEventLoop } from './common';
 import { MAX_UNZIPPED_BYTES } from './zip';
 import {
-  TAG, parseRecords, buildTree, inflateBudgeted, chargeRead, readParaText, ctrlIdAt, readUtf16, u16, u32,
+  TAG, parseRecords, buildTree, inflateBudgeted, chargeRead, readParaText, ctrlIdAt, readUtf16, stripPua, u16, u32,
   type HwpRecord, type InflateBudget, type Pace,
 } from './hwp-records';
 import { readDocInfo, type BinDataEntry } from './hwp-docinfo';
@@ -36,8 +36,11 @@ const MAX_SHAPE_DEPTH = 32;
 const YIELD_EVERY = 200;
 /** SHAPE_COMPONENT_PICTURE 의 BinItem id 위치(테두리 12 + 좌표 32 + 자르기 16 + 여백 8 + 밝기·대비·효과 3) */
 const PICTURE_BIN_ID_OFFSET = 71;
-/** 본문 내용을 담는 컨트롤 — 나머지(구역·단 정의, 머리말·꼬리말, 각주·미주, 숨은 설명, 필드…)는 본문이 아니다. */
-const CONTENT_CTRLS = new Set(['tbl ', 'gso ', 'eqed']);
+/**
+ * 본문 내용을 담는 컨트롤 — 나머지(구역·단 정의, 머리말·꼬리말, 각주·미주, 숨은 설명, 필드…)는 본문이 아니다.
+ * 글자 겹침(tcps)·덧말(tdut)은 글자가 PARA_TEXT 가 아니라 컨트롤 안에 있다(QA36: 통째로 빠졌다).
+ */
+const CONTENT_CTRLS = new Set(['tbl ', 'gso ', 'eqed', 'tcps', 'tdut']);
 
 /**
  * 문서 하나를 읽는 동안 함께 쓰는 것 — 양보 지점(표·셀·글상자 문단마다 시간으로 양보하고 취소를 본다)과 문서
@@ -63,6 +66,16 @@ function equationText(ctrl: HwpRecord): string {
   if (!eq || eq.data.length < 6) return '';
   const s = readUtf16(eq.data, 6, u16(eq.data, 4)).replace(/\s+/g, ' ').trim();
   return s ? `[수식: ${s}]` : '';
+}
+
+/**
+ * 글자 겹침(tcps: 글자 수 u16 @4 · 글자 @6)·덧말(tdut: 본말 길이 u16 @4 · 본말 @6 · 덧말 …)의 글자 — 본문 흐름에
+ * 그대로 둔다(hwpx.ts inlineText 와 같은 규칙). 겹친 글자는 한 글자 모양이라 공백을 지우고, 덧말(위·아래의 작은
+ * 주석 글자)은 싣지 않는다. PUA·제어 문자는 본문(readParaText)처럼 지운다.
+ */
+function inlineCtrlText(ctrl: HwpRecord): string {
+  const s = stripPua(readUtf16(ctrl.data, 6, u16(ctrl.data, 4))).replace(/[\u0000-\u001f]/g, '');
+  return ctrlIdAt(ctrl.data, 0) === 'tcps' ? s.replace(/\s+/g, '') : s;
 }
 
 function pictureBinId(pic: HwpRecord): number {
@@ -160,6 +173,10 @@ async function readParagraph(para: HwpRecord, depth: number, tableText: TableTex
         }
         break;
       }
+      case 'tcps':
+      case 'tdut':
+        append(inlineCtrlText(ctrl));
+        break;
       // 그 밖의 컨트롤은 본문이 아니다. 필드의 **표시 텍스트**는 컨트롤 밖 PARA_TEXT 에 있어 잃지 않는다.
     }
   };
@@ -194,6 +211,7 @@ function plainTextWithPics(nodes: HwpRecord[]): { text: string; pics: number[] }
       const id = ctrlIdAt(n.data, 0);
       if (!CONTENT_CTRLS.has(id)) return; // 머리말·각주 등은 폴백에서도 제외
       if (id === 'eqed') { const m = equationText(n); if (m) text += ` ${m} `; }
+      else if (id === 'tcps' || id === 'tdut') text += inlineCtrlText(n);
     }
     for (const c of n.children) visit(c);
   };

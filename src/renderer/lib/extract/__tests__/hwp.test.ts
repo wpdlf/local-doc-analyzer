@@ -6,7 +6,7 @@ import { createHwpExtractor, hwpExtractor } from '../hwp';
 import type { ExtractOptions } from '../types';
 import { buildCfb } from '../../../../../test/fixtures/cfb-builder';
 import {
-  buildHwp, para, table, cell, textBox, picture, groupedPicture, equation, ctrl, serialize, toArrayBuffer, T, type HwpSpec,
+  buildHwp, para, table, cell, textBox, picture, groupedPicture, equation, ctrl, serialize, toArrayBuffer, T, idBytes, type HwpSpec, type Rec,
 } from '../../../../../test/fixtures/hwp-builder';
 import { emptyBlockBomb } from './helpers/deflate-bomb';
 import { MAX_DOC_GRID_CELLS } from '../table';
@@ -130,6 +130,45 @@ describe('표', () => {
     let t = table(1, 1, [cell(0, 0, '가장 안쪽')]);
     for (let i = 0; i < 20; i++) t = table(1, 1, [{ row: 0, col: 0, paras: [para(t)] }]);
     expect((await extract({ sections: [[para(t)]] })).units.join('')).toContain('가장 안쪽');
+  });
+});
+
+describe('글자 겹침 · 덧말 (QA36)', () => {
+  const le16b = (v: number) => [v & 0xff, (v >>> 8) & 0xff];
+  const utf16b = (s: string) => Array.from({ length: s.length }, (_, i) => le16b(s.charCodeAt(i))).flat();
+  /** 글자 겹침(tcps) — id · 글자 수 · 글자 · 테두리 종류 · 안 글자 크기 · 펼침 · 글자 모양 수(0) */
+  const overlap = (chars: string): Rec => ({ tag: T.CTRL_HEADER, data: new Uint8Array([...idBytes('tcps'), ...le16b(chars.length), ...utf16b(chars), 1, 0, 0, 0]) });
+  /** 덧말(tdut) — id · 본말 · 덧말 · 위치 · 크기 비율 · 옵션 · 스타일 · 정렬 */
+  const ruby = (main: string, sub: string): Rec => ({
+    tag: T.CTRL_HEADER,
+    data: new Uint8Array([...idBytes('tdut'), ...le16b(main.length), ...utf16b(main), ...le16b(sub.length), ...utf16b(sub), ...Array<number>(20).fill(0)]),
+  });
+  /** 실물처럼 컨트롤 문자를 23(덧말 · 글자 겹침)으로 — 빌더는 모르는 id 를 11 로 쓴다. */
+  const code23 = (p: Rec): Rec => {
+    const pt = p.children!.find((c) => c.tag === T.PARA_TEXT)!;
+    for (let i = 0; i + 1 < pt.data.length; i += 2) if (pt.data[i] === 11 && pt.data[i + 1] === 0) pt.data[i] = 23;
+    return p;
+  };
+
+  it('글자 겹침(tcps)의 글자를 그 자리에 남긴다 — 공백 · PUA 는 지운다', async () => {
+    const doc = await extract({ sections: [[code23(para(['제', overlap('○ 1'), '조', overlap(String.fromCharCode(0xe001))]))]] });
+    expect(doc.units).toEqual(['제○1조']);
+  });
+
+  it('덧말(tdut)은 본말을 그 자리에 남기고 덧말(작은 글자)은 싣지 않는다', async () => {
+    const doc = await extract({ sections: [[code23(para(['이 ', ruby('漢字', '한자'), ' 표기']))]] });
+    expect(doc.units).toEqual(['이 漢字 표기']);
+  });
+
+  it('표 셀 안과 깊이 상한을 넘은 평문 폴백에서도 잃지 않는다', async () => {
+    const inCell = table(1, 1, [{ row: 0, col: 0, paras: [code23(para(['셀', overlap('2')]))] }]);
+    let deep = table(1, 1, [{ row: 0, col: 0, paras: [code23(para(['깊은 ', ruby('본말', '작은글자'), overlap('3')]))] }]);
+    for (let i = 0; i < 20; i++) deep = table(1, 1, [{ row: 0, col: 0, paras: [para(deep)] }]);
+    const all = (await extract({ sections: [[para(inCell), para(deep)]] })).units.join('\n');
+    expect(all).toContain('셀2');
+    expect(all).toContain('본말');
+    expect(all).toContain('3');
+    expect(all).not.toContain('작은글자');
   });
 });
 

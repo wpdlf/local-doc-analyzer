@@ -61,6 +61,19 @@ function equationScriptText(el: Element): string | null {
   return m ? ` ${m} ` : '';
 }
 
+/**
+ * 글자 겹침(hp:compose)의 composeText 속성 · 덧말(hp:dutmal)의 본말(hp:mainText) — hp:t 가 아니라 통째로 빠졌다
+ * (QA36, hwp.ts inlineCtrlText 와 같은 규칙). 겹친 글자는 한 글자 모양이라 공백을 지우고, 덧말(hp:subText —
+ * 위·아래의 작은 주석 글자)은 싣지 않는다. 둘 다 아니면 null.
+ */
+function inlineText(el: Element): string | null {
+  switch (localName(el)) {
+    case 'compose': return (attr(el, 'composeText') ?? '').replace(/\s+/g, '');
+    case 'dutmal': return childrenNamed(el, 'mainText')[0]?.textContent ?? '';
+    default: return null;
+  }
+}
+
 /** 문단 하나를 읽은 결과 — 런 사이에 표가 끼면 텍스트가 여러 조각으로 갈린다. */
 interface ParaOut {
   /** 순서대로의 블록 텍스트(텍스트 조각 · 표) */
@@ -117,6 +130,8 @@ function readParagraph(p: Element, depth: number, tableText: (tbl: Element, dept
       }
       return true;
     }
+    const inline = inlineText(el);
+    if (inline !== null) { append(inline); return true; }
     return false;
   };
   for (const el of walk(p, skip)) {
@@ -131,7 +146,7 @@ function plainText(el: Element): string {
   let s = '';
   for (const e of walk(el, (x) => SKIPPED.has(localName(x)))) {
     if (localName(e) === 't') s += tText(e);
-    else s += equationScriptText(e) ?? '';
+    else s += equationScriptText(e) ?? inlineText(e) ?? '';
   }
   return s;
 }
@@ -144,7 +159,7 @@ function plainTextWithPics(el: Element): { text: string; pics: string[] } {
     const name = localName(e);
     if (name === 't') s += tText(e);
     else if (name === 'img') { const ref = attr(e, 'binaryItemIDRef'); if (ref) pics.push(ref); }
-    else s += equationScriptText(e) ?? '';
+    else s += equationScriptText(e) ?? inlineText(e) ?? '';
   }
   return { text: s, pics };
 }

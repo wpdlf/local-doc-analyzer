@@ -200,6 +200,39 @@ describe('hwpx — 수식(hp:equation)', () => {
   });
 });
 
+// QA36(Low): 글자 겹침(hp:compose)의 글자는 composeText 속성에, 덧말(hp:dutmal)의 본말은 hp:mainText 에 있어
+// hp:t 만 모으는 읽기에서 통째로 빠졌다(.hwp 의 tcps · tdut 와 같은 결함).
+describe('hwpx — 글자 겹침 · 덧말 (QA36)', () => {
+  const compose = (text: string) => `<hp:compose circleType="SHAPE_CIRCLE" charSz="-3" composeType="SPREAD" charPrCnt="10" composeText="${text}"><hp:charPr prIDRef="4294967295"/><hp:charPr prIDRef="4294967295"/></hp:compose>`;
+  const dutmal = (main: string, sub: string) => `<hp:dutmal posType="TOP" szRatio="0" option="4" styleIDRef="0" align="CENTER"><hp:mainText>${main}</hp:mainText><hp:subText>${sub}</hp:subText></hp:dutmal>`;
+
+  it('글자 겹침의 composeText 를 그 자리에 남긴다 — 공백은 지운다', async () => {
+    const doc = await extract(hwpx([sec(p(run(t('제')) + run(compose('○ 1')) + run(t('조'))))]));
+    expect(doc.units[0]).toBe('제○1조');
+  });
+
+  it('덧말은 본말을 그 자리에 남기고 덧말(작은 글자)은 싣지 않는다', async () => {
+    const doc = await extract(hwpx([sec(p(run(t('이 ')) + run(dutmal('漢字', '한자')) + run(t(' 표기'))))]));
+    expect(doc.units[0]).toBe('이 漢字 표기');
+  });
+
+  it('깊이 상한을 넘은 평문 폴백에서도 잃지 않는다 — 셀 안 표(plainText) · 글상자 안 글상자(plainTextWithPics)', async () => {
+    const inner = p(run(t('깊은 ')) + run(dutmal('본말', '작은글자')) + run(compose('3')));
+    let cellContent = inner;
+    for (let i = 0; i < 18; i++) {
+      cellContent = p(run(`<hp:tbl rowCnt="1" colCnt="1"><hp:tr><hp:tc><hp:subList>${cellContent}</hp:subList><hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/></hp:tc></hp:tr></hp:tbl>`));
+    }
+    let boxContent = inner;
+    for (let i = 0; i < 18; i++) boxContent = p(run(`<hp:rect><hp:drawText><hp:subList>${boxContent}</hp:subList></hp:drawText></hp:rect>`));
+    for (const doc of [cellContent, boxContent]) {
+      const all = (await extract(hwpx([sec(doc)]))).units.join('\n');
+      expect(all).toContain('본말');
+      expect(all).toContain('3');
+      expect(all).not.toContain('작은글자');
+    }
+  });
+});
+
 describe('hwpx — 제목·실패 계약', () => {
   const header = `<hh:head ${NS}><hh:paraPr id="5"><hh:heading type="OUTLINE" level="0"/></hh:paraPr></hh:head>`;
 
