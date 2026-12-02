@@ -396,16 +396,17 @@ export function OllamaSetupWizard() {
                 https://ollama.com
               </button>
             </p>
-            <div className="flex gap-3 justify-center">
+            {/* 버튼이 셋(오래된 Ollama 안내)일 때 영어 문구가 max-w-md 안에서 버튼 속 두 줄로 꺾였다 — 글자는 꺾지 않고 버튼째 다음 줄로 넘긴다. */}
+            <div className="flex flex-wrap gap-3 justify-center">
               {ollamaOutdated && (
-                <button onClick={() => window.electronAPI.openExternal('https://ollama.com/download')} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors">
+                <button onClick={() => window.electronAPI.openExternal('https://ollama.com/download')} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors whitespace-nowrap">
                   {t('setup.updateOllama')}
                 </button>
               )}
-              <button onClick={startSetup} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors">
+              <button onClick={startSetup} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors whitespace-nowrap">
                 {t('common.retry')}
               </button>
-              <button onClick={() => setView('settings')} className="px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 rounded hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
+              <button onClick={() => setView('settings')} className="px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 rounded hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors whitespace-nowrap">
                 {t('setup.otherProvider')}
               </button>
             </div>
