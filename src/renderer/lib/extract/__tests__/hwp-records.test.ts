@@ -86,6 +86,23 @@ describe('inflateBudgeted — 문서 전체 누적 예산', () => {
     expect(await inflateBudgeted(z, { remaining: 1_000_000 })).toEqual(src);
   });
 
+  it('여러 블록 · 여러 청크에 걸친 텍스트형 스트림을 끝까지 푼다 — 마지막 블록이 시작됐다고 끝난 것이 아니다', async () => {
+    // streamEnded 는 "마지막 블록 표시(f)" 와 "진행 중인 블록 없음(!l)" 둘 다 봐야 한다. 마지막 블록이 청크 경계에
+    // 걸리면 f 만 서고 l 은 남는다 — 그때 멈추면 구역 끝이 조용히 잘린다. 크기를 고루 바꿔 경계 위치를 흩는다.
+    let seed = 1;
+    const words = Array.from({ length: 400 }, (_, i) => `낱말${i} `);
+    for (let k = 0; k < 35; k++) {
+      const n = 3_000 + k * 29_989;
+      let s = '';
+      while (s.length < n) { seed = (seed * 1_103_515_245 + 12_345) >>> 0; s += words[seed % words.length]; }
+      const src = new TextEncoder().encode(s);
+      const z = new Uint8Array(deflateRawSync(src));
+      const out = await inflateBudgeted(z, { remaining: 1e9 });
+      expect(out.length).toBe(src.length);
+      expect(Buffer.compare(out, src)).toBe(0);
+    }
+  });
+
   it('예산은 호출 사이에 누적된다 — 각각은 상한 안이어도 합이 넘으면 DOC_TOO_LARGE', async () => {
     const budget = { remaining: 150_000 };
     const z = deflateSync(noise(100_000));

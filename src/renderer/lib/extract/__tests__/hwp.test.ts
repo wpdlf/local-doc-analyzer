@@ -10,6 +10,7 @@ import {
 } from '../../../../../test/fixtures/hwp-builder';
 import { emptyBlockBomb } from './helpers/deflate-bomb';
 import { MAX_DOC_GRID_CELLS } from '../table';
+import { MAX_PAGE_COUNT } from '../../pdf-parser';
 
 const FIT = vi.fn(async (b: Uint8Array) => ({ base64: `b${b[0]}`, width: 100, height: 100, mimeType: 'image/jpeg' as const }));
 const x = createHwpExtractor({ fitImage: FIT });
@@ -57,6 +58,34 @@ describe('본문 · 쪽 나눔', () => {
     const p = para('앞');
     p.children!.push(table(1, 1, [cell(0, 0, '숨은 표')]));
     expect((await extract({ sections: [[p]] })).units[0]).toContain('숨은 표');
+  });
+
+  it('같은 종류 컨트롤 여럿은 자리표시 순서대로 하나씩 짝짓는다 — 한 문단에 표 둘 · 수식 둘', async () => {
+    const t = (s: string) => table(1, 1, [cell(0, 0, s)]);
+    const doc = await extract({ sections: [[para(['가', t('표1'), '나', equation('x'), '다', t('표2'), '라', equation('y'), '마'])]] });
+    expect(doc.units[0]).toBe('가\n\n| 표1 |\n| --- |\n\n나 [수식: x] 다\n\n| 표2 |\n| --- |\n\n라 [수식: y] 마');
+  });
+
+  it('구역 스트림은 번호순이다 — 11개 이상이면 사전순(Section10 이 Section2 앞)과 갈린다', async () => {
+    const sections = Array.from({ length: 12 }, (_, i) => [para(`구역${i}`)]);
+    expect((await extract({ sections })).units).toEqual(sections.map((_, i) => `구역${i}`));
+  });
+
+  it('한 구역 안에서도 최상위 문단 200개마다 양보하고 취소를 본다', async () => {
+    // 무압축 · 표 없음 — 압축 해제와 표 처리의 양보가 없어 남는 양보 지점은 구역 시작과 문단 200개마다뿐이다.
+    const index = indexOf({ flags: 0, sections: [Array.from({ length: 1000 }, (_, i) => para(`문단${i}`))] });
+    const ac = new AbortController();
+    // 구역 시작의 양보가 끝난 **뒤**에 취소가 오도록 타이머를 두 겹으로 건다.
+    const onProgress = (cur: number) => { if (cur === 0) setTimeout(() => setTimeout(() => ac.abort(), 0), 0); };
+    expect(await failCode(x.extract(index, { extractImages: false, signal: ac.signal, onProgress }))).toBe('ABORTED');
+    // 양보 횟수 — 구역 시작 1 + 문단 200개마다 5 (yieldToEventLoop 은 setTimeout 0 이다)
+    const spy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      await x.extract(index, { extractImages: false });
+      expect(spy.mock.calls.filter(([, ms]) => !ms).length).toBeGreaterThanOrEqual(1 + 1000 / 200);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('텍스트가 없으면 DOC_NO_TEXT', async () => {
@@ -259,6 +288,13 @@ describe('그림', () => {
     expect(doc.images.map((i) => i.base64)).toEqual(['b2']);
   });
 
+  it('무압축 문서(flags bit0 = 0)의 그림(압축 설정 "문서 따름")은 풀지 않고 그대로 싣는다', async () => {
+    // JPEG SOI(FF D8)로 시작 — deflate 로 풀려 하면 첫 바이트가 BTYPE=11(예약)이라 실패해 그림이 빠진다.
+    const jpeg = Uint8Array.from({ length: 64 }, (_, i) => [0xff, 0xd8, 0xff, 0xe0][i] ?? 7);
+    const doc = await extract({ flags: 0, bins: [{ id: 1, ext: 'jpg', bytes: jpeg }], sections: [[para(['a', picture(1)])]] }, { extractImages: true });
+    expect(doc.images.map((i) => i.base64)).toEqual(['b255']);
+  });
+
   it('extractImages=false 면 그림을 풀지도 않는다', async () => {
     FIT.mockClear();
     const doc = await extract({ bins: [bin(1)], sections: [[para(['a', picture(1)])]] });
@@ -279,6 +315,12 @@ describe('거절 · 손상 · 상한', () => {
     ['DocInfo 없음', { omit: ['DocInfo'] }, 'DOC_CORRUPT'],
   ])('%s → %s', async (_name, over, code) => {
     expect(await failCode(extract({ sections: [[para('본문')]], ...over }))).toBe(code);
+  });
+
+  it(`단위가 MAX_PAGE_COUNT(${MAX_PAGE_COUNT}) 를 넘으면 PDF_TOO_MANY_PAGES — 경계(${MAX_PAGE_COUNT}개)는 연다`, async () => {
+    const pages = (n: number) => [Array.from({ length: n }, (_, i) => para(`쪽${i}`, { breakType: 0x04 }))];
+    expect((await extract({ sections: pages(MAX_PAGE_COUNT) })).units).toHaveLength(MAX_PAGE_COUNT);
+    expect(await failCode(extract({ sections: pages(MAX_PAGE_COUNT + 1) }))).toBe('PDF_TOO_MANY_PAGES');
   });
 
   it('구역 하나가 깨지면 일부만 내지 않고 문서 전체가 DOC_CORRUPT (압축 · 무압축)', async () => {
