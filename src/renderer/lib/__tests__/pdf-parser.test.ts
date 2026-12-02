@@ -223,23 +223,26 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
     g.ImageData = FakeImageData;
 
     try {
-      const mockPage = {
+      // QA36: 그림 id 는 진짜 pdfjs 처럼 쪽마다 다르게(`img_p{쪽}_{n}`) 준다. 종전 흉내는 모든 쪽 · 모든 참조가
+      // 'img1' 하나였는데, 진짜 pdfjs 에서 같은 id 는 같은 그림이다 — 이제 추출기가 같은 objId 의 반복 참조를
+      // 다시 가져오지 않으므로, 그 흉내로는 "서로 다른 그림이 많다" 는 이 테스트의 전제가 성립하지 않는다.
+      const makePage = (pageNo: number) => ({
         getTextContent: vi.fn().mockResolvedValue({
           items: [{ str: '프로세스는 실행 중인 프로그램의 인스턴스이다. 운영체제는 프로세스를 관리한다.' }],
         }),
         getOperatorList: vi.fn().mockResolvedValue({
           fnArray: new Array(OPS_PER_PAGE).fill(85), // OPS.paintImageXObject
-          argsArray: new Array(OPS_PER_PAGE).fill(['img1']),
+          argsArray: Array.from({ length: OPS_PER_PAGE }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
         }),
         // 콜백 형태 — 실제 page.objs.get(id, cb) 호출 규약과 일치.
         objs: { get: vi.fn((_id: string, cb: (obj: unknown) => void) => cb(fakeImage)) },
         commonObjs: { get: vi.fn() },
         cleanup: vi.fn(),
-      };
+      });
 
       const mockPdf = {
         numPages: PAGES,
-        getPage: vi.fn().mockResolvedValue(mockPage),
+        getPage: vi.fn((n: number) => Promise.resolve(makePage(n))),
         destroy: vi.fn().mockResolvedValue(undefined),
       };
       (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({
@@ -293,21 +296,24 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
     g.ImageData = FakeImageData;
 
     try {
-      const mockPage = {
+      // QA36: id 는 쪽마다 · 참조마다 다르게 준다 — 같은 objId 는 이제 가져오기 전에 걸러지므로(objId 중복 제거),
+      // 그것만으로는 이 테스트가 지키는 **바이트 시그니처** 중복 제거를 타지 않는다. 진짜 pdfjs 에서도 같은 로고가
+      // 앞쪽에서는 쪽마다 다른 id(img_p0_1 · img_p1_1 …)로 온다 — 시그니처가 그것을 접는다.
+      const makePage = (pageNo: number) => ({
         getTextContent: vi.fn().mockResolvedValue({
           items: [{ str: '프로세스는 실행 중인 프로그램의 인스턴스이다. 운영체제는 프로세스를 관리한다.' }],
         }),
         getOperatorList: vi.fn().mockResolvedValue({
           fnArray: new Array(OPS_PER_PAGE).fill(85),
-          argsArray: new Array(OPS_PER_PAGE).fill(['img1']),
+          argsArray: Array.from({ length: OPS_PER_PAGE }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
         }),
         objs: { get: vi.fn((_id: string, cb: (obj: unknown) => void) => cb(fakeImage)) },
         commonObjs: { get: vi.fn() },
         cleanup: vi.fn(),
-      };
+      });
       const mockPdf = {
         numPages: PAGES,
-        getPage: vi.fn().mockResolvedValue(mockPage),
+        getPage: vi.fn((n: number) => Promise.resolve(makePage(n))),
         destroy: vi.fn().mockResolvedValue(undefined),
       };
       (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({ promise: Promise.resolve(mockPdf) });

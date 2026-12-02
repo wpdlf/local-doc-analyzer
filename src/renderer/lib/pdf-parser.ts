@@ -418,8 +418,13 @@ export async function parsePdf(
   const allImages: PageImage[] = [];
   // QA22(B-MED): 이미 담은 이미지의 시그니처 — 문서 내 반복 이미지(로고·머리말 장식) 제외용.
   const seenImageSignatures = new Set<string>();
-  // 문서 전체에서 검사한 이미지 수(채택 여부 무관) — 위 shouldExtractMoreImages 의 두 번째 예산.
-  const imageStats = { examined: 0 };
+  // 문서 전체 그림 예산(검사 수 · 본 objId · 채택 수 · 소진 표식) — ImageBudget 참조.
+  const imageBudget: ImageBudget = {
+    examined: 0,
+    seenObjIds: new Set<string>(),
+    accepted: () => allImages.length,
+    exceeded: false,
+  };
   // QA28(B2-Low → QA22 배선 누락): QA22 가 `pdf.imageBudgetNotice` 문구를 추가하고 "안내도 뜨지
   // 않았다" 고 적었지만 방출자가 없어 한 번도 표시되지 않았다. 예산 초과(신규 이미지가 남은 슬롯보다
   // 많음)를 관측해 handlePdfData 가 파싱 완료 후 고지한다.
@@ -445,9 +450,16 @@ export async function parsePdf(
               // QA23(C-MED): 채택 수뿐 아니라 **검사 수**도 예산이다. 채택되지 않는 이미지(고해상
               // 스캔 거절·중복 로고)만 반복되면 채택 수가 영원히 차지 않아 500페이지 전부에
               // getOperatorList + 전체 디코딩이 돌았다.
-              if (!shouldExtractMoreImages(allImages.length, imageStats.examined)) return [];
+              // QA36: 예산이 이미 바닥이라 이 쪽을 **보지 않고** 넘기는 것도 표식을 세운다. 종전에는
+              // 조용히 [] 였다 — 슬롯이 앞 배치에서 정확히 찼거나 검사 수가 다 쓰였으면, 뒤쪽 도표가 빠졌는데
+              // 안내가 없었다. 이 쪽에 그림이 있는지는 연산자 목록(가장 비싼 호출)을 받아야 알 수 있으므로
+              // 보수적으로 "보지 못한 쪽이 남았다" 를 표식의 근거로 삼는다(문구도 "포함되지 않을 수 있습니다").
+              if (!shouldExtractMoreImages(allImages.length, imageBudget.examined)) {
+                imageBudget.exceeded = true;
+                return [];
+              }
               try {
-                return await extractPageImages(page, i, imageStats);
+                return await extractPageImages(page, i, imageBudget);
               } catch {
                 return [];
               }
@@ -570,7 +582,7 @@ export async function parsePdf(
       chapters,
       images: allImages.slice(0, MAX_TOTAL_IMAGES),
       createdAt: new Date(),
-      ...(imageBudgetExceeded ? { imageBudgetExceeded: true } : {}),
+      ...(imageBudgetExceeded || imageBudget.exceeded ? { imageBudgetExceeded: true } : {}),
     };
   } finally {
     // 파싱 종료 시 PDF 문서 내부 리소스 해제 — 정상/취소/에러 모두 동일
@@ -957,11 +969,47 @@ export function readPdfjsImage(obj: unknown): PdfjsImage | null {
   return null;
 }
 
+/**
+ * 문서 전체 그림 예산 — parsePdf 가 만들어 모든 쪽이 공유한다(배치 안의 쪽들은 동시에 돈다).
+ *
+ * QA36: 규칙을 비-PDF 경로의 collectImages(extract/common.ts)와 맞춘다.
+ *  - 같은 그림의 반복 참조(같은 objId)는 다시 가져오지도, 검사 수에 넣지도 않는다. 종전에는 참조마다 셌다 —
+ *    모든 쪽에 같은 장식 그림 3개가 있는 200쪽 덱은 장식 참조만으로 검사 예산(400)이 바닥나 뒤쪽 고유 도표가
+ *    한 장도 뽑히지 않았다(합성 덱 실측 0/11, 안내 없음).
+ *  - 예산은 쪽 시작이 아니라 **그림 참조마다** 확인한다. 쪽 시작에서만 보면 같은 배치의 10쪽이 같은 검사 수에서
+ *    출발해 예산을 쪽당 그림 수만큼 넘겼다.
+ *  - 예산 때문에 보지 못한 새 그림이 있으면 `exceeded` 를 세운다 → doc.imageBudgetExceeded → 안내.
+ * objId 는 쪽 그림이면 `img_p{쪽}_{n}`(쪽마다 다르다), 공유 그림이면 `g_…`(문서 전체에서 같다)라 문서 전체
+ * 집합 하나로 둘 다 거른다. 같은 그림이 앞쪽에서 서로 다른 쪽 id 로 온 경우는 바이트 시그니처가 거른다(QA22).
+ */
+interface ImageBudget {
+  /** 문서 전체에서 **가져온** 서로 다른 그림 수(채택 여부 무관, QA23) */
+  examined: number;
+  /** 이미 가져온(가져오기를 시작한) objId */
+  seenObjIds: Set<string>;
+  /** 문서 전체에서 채택된 수 — 다른 쪽이 그동안 채웠을 수 있어 매번 다시 읽는다 */
+  accepted: () => number;
+  /** 예산 때문에 보지 못한 새 그림이 있었다 */
+  exceeded: boolean;
+}
+
+/**
+ * pdfjs 가 그림을 둔 저장소 — pdfjs 자신의 규칙(canvas.js getObject)과 같다: `g_` 로 시작하는 id 는 문서 공용
+ * 저장소(commonObjs), 나머지는 쪽 저장소(objs).
+ *
+ * QA36: 종전에는 항상 `page.objs` 를 봤다. pdfjs 는 두 쪽 이상이 쓰는 그림(GlobalImageCache)을 그 다음 쪽부터
+ * `g_…` id 로 보내고 픽셀을 commonObjs 에 두는데, `objs.get(g_…)` 는 콜백을 영영 부르지 않는다 — 참조마다 1초
+ * 시간 초과가 쪽 안에서 직렬로 쌓였다(200쪽 합성 덱 417회 · +42초, 공유 아이콘을 20번 그린 쪽 20.2초).
+ */
+function pdfjsObjectStore(page: PDFPageProxy, objId: string): PDFPageProxy['objs'] | undefined {
+  return objId.startsWith('g_') ? page.commonObjs : page.objs;
+}
+
 async function extractPageImages(
   page: PDFPageProxy,
   pageIndex: number,
-  /** 문서 전체에서 **검사한** 이미지 수(채택 여부 무관) — 호출자가 공유해 예산으로 쓴다(QA23). */
-  stats?: { examined: number },
+  /** 문서 전체 그림 예산 — 호출자(parsePdf)가 모든 쪽에 같은 객체를 넘긴다. */
+  budget: ImageBudget,
 ): Promise<PageImage[]> {
   const { OPS } = await loadPdfjs(); // 메모이즈됨 — parsePdf 가 이미 로드해 즉시 반환
   // getOperatorList 는 pdfjs 내부 content stream 파싱을 수행 — 손상된 PDF 에서 hang 가능.
@@ -1003,9 +1051,16 @@ async function extractPageImages(
     // 호출하지 않아 1s 타임아웃까지 낭비하는 dead path 가 되므로 사전 거절.
     if (!Array.isArray(args) || typeof args[0] !== 'string' || args[0].length === 0) continue;
     const imageName = args[0];
+    // QA36: 이미 가져온 그림의 반복 참조는 건너뛴다 — 세지도 않는다(ImageBudget 참조).
+    if (budget.seenObjIds.has(imageName)) continue;
+    const store = pdfjsObjectStore(page, imageName);
+    if (!store) continue;
     // 여기서부터가 비싼 구간(objs.get → 디코딩 → 캔버스 → base64). 채택되든 거절되든 "본 것"으로
     // 센다 — 거절만 반복되는 문서(고해상 스캔·반복 로고)에서 작업량이 무한히 늘지 않도록.
-    if (stats) stats.examined++;
+    // QA36: 확인과 증가를 await 없이 붙여 둔다 — 같은 배치의 쪽들이 동시에 돌아도 예산을 넘기지 않는다.
+    if (budget.examined >= MAX_EXAMINED_IMAGES) { budget.exceeded = true; break; }
+    budget.examined++;
+    budget.seenObjIds.add(imageName);
     let imgData: PdfjsImage | null = null;
     try {
       imgData = await new Promise<PdfjsImage>((resolve, reject) => {
@@ -1013,7 +1068,7 @@ async function extractPageImages(
         const timer = setTimeout(() => {
           if (!settled) { settled = true; reject(new Error('timeout')); }
         }, 1000);
-        page.objs.get(imageName, (obj: unknown) => {
+        store.get(imageName, (obj: unknown) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
@@ -1031,6 +1086,9 @@ async function extractPageImages(
     if (pixels > MAX_IMAGE_PIXELS) continue; // OOM 방지
     // RGBA 변환 출력 크기 체크 (CMYK 등 배치 병렬 처리 시 메모리 보호)
     if (pixels * 4 > 16 * 1024 * 1024) continue; // 16MB per image
+    // QA36: 채택 슬롯도 그림마다 확인한다 — 다른 쪽이 그동안 다 채웠으면 디코딩(가장 비싼 단계) 전에 멈추고
+    // 표식을 세운다. 크기 규칙을 통과한 그림만 여기 온다(아이콘 때문에 안내가 뜨지 않는다).
+    if (budget.accepted() + images.length >= MAX_TOTAL_IMAGES) { budget.exceeded = true; break; }
 
     try {
       const base64 = await imageToBase64(imgData);
