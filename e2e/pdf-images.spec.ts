@@ -47,6 +47,9 @@ test('PDF 의 그림이 이미지 분석 대상으로 뽑힌다 — JPEG · 무�
         ['transparent.pdf', await makeImagePdf({ png: makePng({ seed: 3, transparent: true }) })],
         // 대조군 — 그림이 없는 문서는 표식이 서지 않는다(표식이 늘 true 인 것이 아니다).
         ['text-only.pdf', await makeImagePdf(null)],
+        // QA36: 검색 가능한 스캔(쪽 전체 그림 + 텍스트 층)의 쪽 사진은 본문과 같은 내용이라 Vision 대상이 아니다.
+        // 그림은 위 lossless 와 같은 꼴이라 크기 거름에 걸린 것이 아니다 — 쪽을 덮는다는 판정만 다르다.
+        ['searchable-scan.pdf', await makeImagePdf({ png: makePng({ seed: 4 }) }, { fullPage: true })],
       ];
       const hadImages: Record<string, boolean> = {};
       for (const [name, pdf] of CASES) {
@@ -57,7 +60,9 @@ test('PDF 의 그림이 이미지 분석 대상으로 뽑힌다 — JPEG · 무�
         hadImages[name] = session.hadImages === true;
       }
 
-      expect(hadImages).toEqual({ 'jpeg.pdf': true, 'lossless.pdf': true, 'transparent.pdf': true, 'text-only.pdf': false });
+      expect(hadImages).toEqual({
+        'jpeg.pdf': true, 'lossless.pdf': true, 'transparent.pdf': true, 'text-only.pdf': false, 'searchable-scan.pdf': false,
+      });
       expect(r.pageErrors.map((e) => e.message), '렌더러 에러').toEqual([]);
     } finally {
       await r.app.close().catch(() => { /* 이미 종료 */ });
