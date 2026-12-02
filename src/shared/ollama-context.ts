@@ -158,6 +158,16 @@ export const SAFETY_FACTOR = 1.15;
  *   제어문자        1.8    U+0000 하나가 1토큰이고, 뒤따르는 공백도 병합되지 않아 1토큰이 된다.
  *                          글꼴에 공백 매핑이 없는 PDF 는 공백 자리에 U+0000 이 나온다 — 실문서
  *                          2종에서 본문의 17%·28% 가 이것이었다
+ *   조합형 자모     2.6    (QA36, 2026-12-02 · 넷째 열 qwen3.5:4b) 자소가 분리된(NFD) 한국어 1.12 · 2.97 ·
+ *                          1.56 · 2.97 / 옛한글 1.76 · 2.90 · 2.22 · 2.94 — 자모 하나당, 공백·문장부호 몫을 뺀
+ *                          값. 바이트 단위 토크나이저는 자모 하나(UTF-8 3바이트)에 거의 3토큰을 쓴다.
+ *                          U+1100–11FF · U+A960–A97F · U+D7B0–D7FF 만이다 — 완성형 음절은 0.8 그대로
+ *
+ * 조합형 자모를 음절과 같은 0.8 로 세던 때는 NFD 문서(macOS 에서 만든 파일 · 일부 PDF)의 추정이 실측의
+ * 3분의 1 까지 내려갔다(QA36: NFD 3,037자 → 추정 2,216 × 1.15 = 2,549, 실측 3,071 ~ 7,970). 음절 하나가
+ * 자모 2~3개로 풀리는데 자모 하나를 음절보다 싸게 셌다. 2.6 은 네 모델의 위쪽이라 gemma4:e2b 에서는 NFD
+ * 청크가 2.6배쯤 작게 잡힌다(호출이 늘 뿐 잘리지 않는다). 근본 해법은 추출 단계의 NFC 정규화다(그러면
+ * 자모는 옛한글에만 남는다). 이 값이 제어문자보다 커서 `MAX_CHAR_TOKEN_COST` 도 2.6 이 된다.
  *
  * 표본과 실측값은 `__tests__/token-samples.ts` · `ollama-context.test.ts` 에 있다.
  *
@@ -167,6 +177,8 @@ export const SAFETY_FACTOR = 1.15;
  * 낮게 잡힌다). 그리고 **exaone3.5 는 한국어·영어 밖에서 토큰을 훨씬 많이 쓴다**(중국어 글자당 1.43,
  * 태국어 0.99) — 그 조합까지 덮으려면 다른 모든 모델에서 창이 두 배가 되므로 맞추지 않았다.
  * 남는 오차는 `SAFETY_FACTOR` 와 버킷 올림, 출력 예약이 흡수한다.
+ * **호환 자모**(U+3130–318F, `ㄱ.` `ㅇ` 목록 기호 · `ㅋㅋ`)도 0.8 보다 비싸다 — 호환 자모가 절반인 합성 표본에서
+ * 자모 하나당 1.01 · 1.52 · 3.66 · 2.02(QA36). 문서에서는 줄머리 기호로 드문드문 나와 몫이 작아 이번에는 두었다.
  */
 const COST_DIGIT = 1.2;
 const COST_NEWLINE = 1.1;
@@ -177,10 +189,12 @@ const COST_LETTER = 0.25;
 const COST_SPACE = 0.2;
 const COST_SYMBOL = 1.0;
 const COST_CONTROL = 1.8;
+const COST_CONJOINING_JAMO = 2.6;
 
 /** 글자 하나가 가질 수 있는 가장 큰 비용 — "이 길이의 글이 최악으로 몇 토큰인가" 를 셀 때 쓴다. */
 export const MAX_CHAR_TOKEN_COST = Math.max(
   COST_DIGIT, COST_NEWLINE, COST_CJK, COST_PUNCT, COST_OTHER_SCRIPT, COST_LETTER, COST_SPACE, COST_SYMBOL, COST_CONTROL,
+  COST_CONJOINING_JAMO,
 );
 
 /**
@@ -198,6 +212,7 @@ const units = (cost: number): number => Math.round(cost * TOKEN_COST_UNITS);
 const UNITS_CJK = units(COST_CJK);
 const UNITS_OTHER_SCRIPT = units(COST_OTHER_SCRIPT);
 const UNITS_SYMBOL = units(COST_SYMBOL);
+const UNITS_CONJOINING_JAMO = units(COST_CONJOINING_JAMO);
 
 /** ASCII 128자의 비용표(정수 단위) — 문자열을 한 번 훑으면서 조회만 하면 되도록 미리 채운다. */
 const ASCII_UNITS: readonly number[] = (() => {
@@ -222,12 +237,16 @@ const ASCII_UNITS: readonly number[] = (() => {
  */
 export function charTokenCostUnits(code: number): number {
   if (code < 128) return ASCII_UNITS[code]!;
-  // 한글 완성형 · 통합 한자 · 가나 · 호환 자모 · 한글 자모
+  // 한글 완성형 · 통합 한자 · 가나 · 호환 자모
   if (
     (code >= 0xAC00 && code <= 0xD7AF) || (code >= 0x4E00 && code <= 0x9FFF)
     || (code >= 0x3040 && code <= 0x30FF) || (code >= 0x3130 && code <= 0x318F)
-    || (code >= 0x1100 && code <= 0x11FF)
   ) return UNITS_CJK;
+  // 조합형 한글 자모(NFD 한국어 · 옛한글) — 한글 자모 · 확장 자모 A · 확장 자모 B (QA36)
+  if (
+    (code >= 0x1100 && code <= 0x11FF) || (code >= 0xA960 && code <= 0xA97F)
+    || (code >= 0xD7B0 && code <= 0xD7FF)
+  ) return UNITS_CONJOINING_JAMO;
   // U+2000 아래의 나머지 = 악센트 라틴·그리스·키릴·히브리·아랍·인도계·태국 등 소리글자.
   if (code < 0x2000) return UNITS_OTHER_SCRIPT;
   // 그 위 = 일반 문장부호·화살표·수학기호·도형·전각·서로게이트.

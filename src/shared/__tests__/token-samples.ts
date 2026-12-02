@@ -15,6 +15,15 @@ const AR = 'يدير نظام التشغيل موارد العتاد نيابة 
 
 const NUL = String.fromCharCode(0);
 
+/**
+ * 옛한글 — 확장 자모(초성 U+A960–A97F · 중성/종성 U+D7B0–D7FF)가 섞인 조합형 음절. 완성형이 없어 NFC 로
+ * 정규화해도 자모열로 남는다. 코드포인트로 만든다(편집 도구가 \u 이스케이프를 원시 문자로 바꾼 전례가 있다).
+ */
+const OLD_HANGUL = [
+  [0xA960, 0x1161, 0x11A8], [0x1100, 0xD7B0, 0x11AB], [0xA964, 0x1169, 0xD7CB], [0x1112, 0xD7C3],
+  [0xA97C, 0x1173, 0x11AF], [0x1109, 0x119E, 0xD7DD], [0x110B, 0x1175, 0x20], [0xA966, 0x1166, 0x11B7],
+].map((cps) => String.fromCharCode(...cps)).join('');
+
 /** `s` 를 이어 붙여 정확히 `chars` 자로 맞춘다. */
 export function rep(s: string, chars: number): string {
   return s.repeat(Math.ceil(chars / s.length)).slice(0, chars);
@@ -105,4 +114,9 @@ export const TOKEN_SAMPLES: Record<string, string> = {
   ko_doc: makeLabeledDoc(KO, 40).slice(0, 4000),
   en_doc: makeLabeledDoc(EN, 40).slice(0, 4000),
   emoji: rep('😀🎉🚀✅❌📌🔥💡📊 ', 600),
+  // QA36: 자소가 분리된(NFD) 한국어 — macOS 에서 만든 파일 · 일부 PDF 가 이렇게 준다. 음절 하나가 자모 2~3개로
+  // 늘어나고, 바이트 단위 토크나이저(llama3.2)는 자모 하나에 토큰 두세 개를 쓴다.
+  ko_nfd: rep(KO, 1500).normalize('NFD'),
+  old_hangul: rep(OLD_HANGUL, 1500),
+  compat_jamo: rep('ㄱ. ㄴ. ㄷ. ㅏ ㅓ ㅗ ㅜ ㅋㅋㅋ ㅎㅎ ㅠㅠ ', 1000),
 };
