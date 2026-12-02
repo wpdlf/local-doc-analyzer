@@ -124,7 +124,7 @@ describe('prefixedAttr', () => {
   const el = (xml: string) => parseXml(xml).documentElement;
 
   // 실물 PPTX 순서(`<p:sldId id="256" r:id="rId2"/>` — id 가 먼저)는 여기서 검증하지 않는다:
-  // happy-dom 20.10.6 의 XML 파서가 "무접두 속성 뒤에 같은 로컬명의 접두사 속성"이 오면 그
+  // happy-dom(20.10.6 · 21.0.4)의 XML 파서가 "무접두 속성 뒤에 같은 로컬명의 접두사 속성"이 오면 그
   // 접두사 속성을 el.attributes 에서 통째로 지워버린다(재현: <el xmlns:r=".." id="1" r:id="2"/>
   // → attributes 에 xmlns:r·id 만 남고 r:id 는 없음. 순서를 뒤집으면(r:id 먼저) 둘 다 남는다).
   // prefixedAttr 은 el.attributes 만 보므로 파서가 이미 지운 값은 복구할 수 없다 — 구현 결함이

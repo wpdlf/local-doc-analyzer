@@ -271,7 +271,7 @@ describe('pptx — 실패 계약', () => {
 
 describe('readSlideRelIds — happy-dom 의 속성 드롭 회피(R4)', () => {
   /**
-   * happy-dom 20.10.6 은 `<p:sldId id="256" r:id="rId2"/>` 처럼 무접두 동명 속성(id)이 접두
+   * happy-dom(20.10.6 · 21.0.4)은 `<p:sldId id="256" r:id="rId2"/>` 처럼 무접두 동명 속성(id)이 접두
    * 속성(r:id) **앞**에 오면 r:id 를 조용히 버린다(attributes 순회에서 사라짐). 실제 PowerPoint
    * 파일도 이 순서다. 그래서 슬라이드 순서는 DOM 속성이 아니라 태그 레벨 정규식으로 읽는다.
    * (Chromium 실물은 문제 없다 — Task10 의 E2E 가 실제 순서를 별도로 검증한다.)

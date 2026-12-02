@@ -44,7 +44,7 @@ const P_DEFAULTS = { paraPrIDRef: '0', styleIDRef: '0', pageBreak: '0', columnBr
  * 그러면 `paraPrIDRef="5"` 를 넘겨도 결과 태그에 `paraPrIDRef` 가 **두 번**(override 값 +
  * 기본값) 남는다. 이는 XML well-formedness 위반(중복 속성)이라 표준을 따르는 파서(Chromium
  * DOMParser 등)라면 parsererror → DOC_CORRUPT 가 나야 하는 입력이다. 이전 수정은 순서를
- * 뒤집어 "먼저 나오는 쪽이 이긴다"는 happy-dom 20.10.6 의 관용(중복을 parsererror 없이 받고
+ * 뒤집어 "먼저 나오는 쪽이 이긴다"는 happy-dom(20.10.6 · 21.0.4)의 관용(중복을 parsererror 없이 받고
  * 첫 값만 남김)에 기대는 우회였다 — happy-dom 이 나중 값을 채택하도록 바뀌면 오버라이드가
  * 거꾸로 뒤집혀 "글상자 안 문단은 제목이 되지 않는다" 같은 테스트가 **우연히** 통과하는
  * 거짓 양성이 된다. 애초에 중복 자체를 만들지 않는 쪽(객체 병합)으로 고친다.
