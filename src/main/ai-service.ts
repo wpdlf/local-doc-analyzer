@@ -2547,18 +2547,23 @@ Example: "Memory leaks occur due to missing backpressure[p.12]. The fix is respo
  *   - 문서 **뒤**에 그 언어로 한 줄 더 두면 ja · zh 모두 3/3 정상(통합 단계 포함). 영어 한 줄도 효과가 있었다.
  * think:false 가 악화 요인이지만 그것은 속도를 위해 내린 결정이라 그대로 둔다(ollamaThinkOption 주석).
  *
+ * ## 왜 두 줄인가 (수정 검증 중 추가 실측, gemma4:e2b 3회씩)
+ * 원문이 **한국어**면 그 언어 한 줄로는 고쳐지지 않았다 — 요약 언어 ja 에서 제목만 일본어, 본문은 한국어(0/5,
+ * 수정 전 프롬프트도 0/3). 바로 앞에 영어로 "Do not write in Korean. Write the entire summary in Japanese." 를
+ * 두니 한국어 원문 ja · zh, 영어 원문 ja · zh 모두 3/3. 순서를 바꿔(그 언어 줄이 앞) 봐도 3/3 이었지만, 그 언어
+ * 줄을 **마지막**에 두는 쪽을 택했다. 영어 줄의 "Korean" 은 위 zh 방아쇠("원문이 한국어여도")와 다르다 — 그것은
+ * system 의 양보절이었고 이것은 문서 뒤의 금지문이다. 금지문은 영어 · 한국어 원문 모두에서 결과를 해치지 않았다.
+ *
  * ko 는 달지 않는다 — 결함이 없었고, 앱의 기본 경로라 프롬프트를 바꿀 이유가 없다. auto("원문 언어로")도
  * 특정 언어를 지시할 수 없으므로 달지 않는다. 키는 요청 타입이다(무엇을 그 언어로 쓰라는지가 다르다).
  * 커스텀 템플릿은 언어 지시가 **아예 없었다** — 사용자 프롬프트가 무엇을 하라는지 모르므로 "출력 전부" 로 쓴다.
  */
+const OUTPUT_LANGUAGE_NAME_EN: Record<string, string> = { en: 'English', ja: 'Japanese', zh: 'Simplified Chinese' };
+const OUTPUT_NOUN_EN: Record<'full' | 'chapter' | 'keywords' | 'qa' | 'custom', string> = {
+  full: 'summary', chapter: 'summary', keywords: 'keyword table', qa: 'answer', custom: 'response',
+};
+/** 그 언어로 쓴 마지막 줄. en 은 아래 영어 줄 하나로 충분하므로 두지 않는다. */
 const OUTPUT_LANGUAGE_TAIL: Record<string, Record<'full' | 'chapter' | 'keywords' | 'qa' | 'custom', string>> = {
-  en: {
-    full: 'Write the entire summary of the document above in English.',
-    chapter: 'Write the entire summary of the section above in English.',
-    keywords: 'Write the entire keyword table for the document above in English.',
-    qa: 'Write the entire answer to the question above in English.',
-    custom: 'Write your entire response in English.',
-  },
   ja: {
     full: '以上の文書の要約を、全て日本語で書いてください。',
     chapter: '以上のセクションの要約を、全て日本語で書いてください。',
@@ -2575,10 +2580,14 @@ const OUTPUT_LANGUAGE_TAIL: Record<string, Record<'full' | 'chapter' | 'keywords
   },
 };
 
-/** 프롬프트 끝에 그 언어의 지시 한 줄을 붙인다(해당 없는 언어는 그대로). 형식은 QA36 실측 그대로다. */
-function withOutputLanguageTail(prompt: string, type: keyof typeof OUTPUT_LANGUAGE_TAIL['en'], lang: string): string {
-  const line = OUTPUT_LANGUAGE_TAIL[lang]?.[type];
-  return line ? `${prompt}\n\n---\n${line}` : prompt;
+/** 프롬프트 끝에 언어 지시를 붙인다(해당 없는 언어는 그대로) — 영어 금지문 줄, 그다음 그 언어 줄. 형식은 실측 그대로다. */
+function withOutputLanguageTail(prompt: string, type: keyof typeof OUTPUT_NOUN_EN, lang: string): string {
+  const name = OUTPUT_LANGUAGE_NAME_EN[lang];
+  if (!name) return prompt;
+  const lines = [`Do not write in Korean. Write the entire ${OUTPUT_NOUN_EN[type]} in ${name}.`];
+  const native = OUTPUT_LANGUAGE_TAIL[lang]?.[type];
+  if (native) lines.push(native);
+  return `${prompt}\n\n---\n${lines.join('\n')}`;
 }
 
 export function buildPrompt(text: string, type: 'full' | 'chapter' | 'keywords' | 'qa' | 'custom', language?: string, customPrompt?: string): string {

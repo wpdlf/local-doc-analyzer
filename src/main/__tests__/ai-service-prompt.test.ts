@@ -245,6 +245,21 @@ describe('QA36: 요약 언어 지시는 프롬프트 맨 끝에도 있다', () =
     },
   );
 
+  // 한국어 원문 + 요약 언어 ja 는 그 언어 한 줄로는 고쳐지지 않았다(gemma4:e2b 0/5 — 수정 전에도 3/3 한국어).
+  // 그 바로 앞에 영어로 "한국어로 쓰지 말 것 + 그 언어로" 를 두면 3/3. 그 언어 줄은 여전히 마지막이다.
+  const EN_NAMES: Record<string, string> = { ja: 'Japanese', zh: 'Simplified Chinese', en: 'English' };
+  it.each(TYPES.flatMap((t) => (['ja', 'zh', 'en'] as const).map((l) => [t, l] as const)))(
+    '%s · %s — 꼬리 지시에 영어로 "한국어로 쓰지 말고 그 언어로" 가 있다',
+    (type, lang) => {
+      const { user } = splitPrompt(build(type, lang));
+      const tail = user.slice(user.indexOf('본문 둘째 단락'));
+      const enLine = tail.split('\n').find((l) => /Do not write in Korean/.test(l));
+      expect(enLine, `${type}/${lang}`).toBeDefined();
+      expect(enLine).toMatch(SCRIPT.en!);
+      expect(enLine).toContain(`in ${EN_NAMES[lang]}`);
+    },
+  );
+
   it.each(TYPES)('%s · ko — 한국어는 꼬리 지시를 달지 않는다 (문서가 마지막)', (type) => {
     expect(lastLine(build(type, 'ko'))).toBe('[p.2] 본문 둘째 단락');
   });
