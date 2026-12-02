@@ -12,7 +12,7 @@ import { app, BrowserWindow } from 'electron';
 import { psQuotePath } from './ps-quote';
 // R37 P6 (v0.18.23): pull 진행 출력 파싱 로직 분리 (QA M5) — 위 ps-quote 와 동일 사유.
 // `__tests__/ollama-pull-progress.test.ts` 가 ANSI/개행/퍼센트/상태 매핑 회귀를 가드.
-import { extractLastLine, toProgressEvent, extractPullError } from './ollama-pull-progress';
+import { extractLastLine, toProgressEvent, extractPullError, needsNewerOllama } from './ollama-pull-progress';
 import type { MainProgressEvent } from './ollama-pull-progress';
 
 interface OllamaStatusResult {
@@ -797,7 +797,16 @@ export class OllamaManager {
           const reason = extractPullError(outputTail);
           if (reason) {
             const detail = `${reason} (exit code: ${code})`;
-            safeResolve({ success: false, error: `모델 다운로드 실패: ${detail}`, errorKey: 'pullFailed', errorParams: { detail } });
+            // QA36: 오래된 Ollama 의 거절은 따로 — 처방이 "Ollama 업데이트" 다(needsNewerOllama 참조).
+            const outdated = needsNewerOllama(reason);
+            safeResolve({
+              success: false,
+              error: outdated
+                ? `설치된 Ollama 가 오래되어 이 모델을 받을 수 없습니다. Ollama 를 최신 버전으로 업데이트한 뒤 다시 시도해주세요. (${detail})`
+                : `모델 다운로드 실패: ${detail}`,
+              errorKey: outdated ? 'pullNeedsNewerOllama' : 'pullFailed',
+              errorParams: { detail },
+            });
           } else {
             safeResolve({ success: false, error: `모델 다운로드 실패 (exit code: ${code})`, errorKey: 'pullFailed', errorParams: { detail: `exit code: ${code}` } });
           }

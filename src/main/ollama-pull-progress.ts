@@ -36,6 +36,18 @@ export function extractPullError(raw: string): string | null {
 }
 
 /**
+ * QA36: `extractPullError` 의 사유가 "설치된 Ollama 가 오래돼서 이 모델을 받을 수 없다" 는 뜻인가.
+ *
+ * Ollama 레지스트리는 클라이언트가 요구 버전보다 낮으면 매니페스트 요청을 412 로 거절하고
+ * "…requires a newer version of Ollama" 를 적어 보낸다. 이것을 일반 실패와 나눠야 renderer 가 맞는 처방
+ * (Ollama 업데이트)을 낸다 — 디스크 · 네트워크 힌트와 "다시 시도" 로는 영영 풀리지 않는다.
+ * 문구는 버전마다 다를 수 있어 매니페스트의 412 만으로도 알아본다.
+ */
+export function needsNewerOllama(reason: string): boolean {
+  return /requires a newer version|manifest: 412\b/i.test(reason);
+}
+
+/**
  * ollama pull 은 \r 과 \n 을 혼용하므로 둘 다 기준으로 split 후
  * 마지막 비어있지 않은 줄만 취한다 (진행률은 같은 줄을 \r 로 덮어쓰는 형태).
  */

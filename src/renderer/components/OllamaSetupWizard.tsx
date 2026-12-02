@@ -55,6 +55,11 @@ export function OllamaSetupWizard() {
     : translateMainProgress(progress.ev);
   const [errorCode, setErrorCode] = useState<AppErrorCode | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  // QA36: 받기가 오래된 Ollama 때문에 거절됐다(main 의 pullNeedsNewerOllama). 이때 처방은 디스크 · 네트워크가
+  // 아니라 Ollama 업데이트다 — "다시 시도" 는 이미 설치된 Ollama 를 건너뛰므로 그것만으로는 같은 실패가 되풀이된다.
+  // 업데이트 자체는 사용자가 한다: 설치 경로(install IPC)를 재사용하지 않는 이유는 macOS 쪽이 `brew install`
+  // 이라 이미 깔린 Ollama 를 올리지 않고 성공을 보고하기 때문이다.
+  const [ollamaOutdated, setOllamaOutdated] = useState(false);
   // 한국어 특화 모델(exaone3.5, 약 4.8GB) 선택 설치 — 기본 해제로 첫 설치 용량을 줄인다.
   // 체크박스는 welcome 단계에서만 노출되므로 진행 중 설치 목록이 바뀌지 않는다.
   const [includeKorean, setIncludeKorean] = useState(false);
@@ -118,6 +123,7 @@ export function OllamaSetupWizard() {
     setStep('progress');
     setErrorCode(null);
     setErrorMsg('');
+    setOllamaOutdated(false);
     setItemStatuses(Array.from({ length: 2 + installModels.length }, () => 'pending' as SetupItemStatus));
 
     try {
@@ -181,6 +187,7 @@ export function OllamaSetupWizard() {
         if (cancelledRef.current) return;
         if (!pullResult.success) {
           updateItem(itemIndex, 'error');
+          setOllamaOutdated(pullResult.errorKey === 'pullNeedsNewerOllama');
           handleError('MODEL_PULL_FAIL', translateMainError(pullResult, t('setup.modelDownloadFail', { model: modelName })));
           return;
         }
@@ -368,7 +375,9 @@ export function OllamaSetupWizard() {
           <div className="text-center">
             {/* a11y M3: 설치 실패를 SR 에 즉시 통지 */}
             <p className="text-red-600 dark:text-red-400 mb-2" role="alert">{errorMsg}</p>
-            {errorCode && errorHints[errorCode] && (
+            {ollamaOutdated ? (
+              <p className="text-gray-500 dark:text-gray-400 text-sm mb-4">{t('setup.hint.ollamaOutdated')}</p>
+            ) : errorCode && errorHints[errorCode] && (
               <p className="text-gray-500 dark:text-gray-400 text-sm mb-4">{errorHints[errorCode]}</p>
             )}
             <p className="text-gray-500 dark:text-gray-400 text-sm mb-4">
@@ -378,6 +387,11 @@ export function OllamaSetupWizard() {
               </button>
             </p>
             <div className="flex gap-3 justify-center">
+              {ollamaOutdated && (
+                <button onClick={() => window.electronAPI.openExternal('https://ollama.com/download')} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors">
+                  {t('setup.updateOllama')}
+                </button>
+              )}
               <button onClick={startSetup} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors">
                 {t('common.retry')}
               </button>

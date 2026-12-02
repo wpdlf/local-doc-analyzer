@@ -238,6 +238,74 @@ describe('OllamaSetupWizard 선택 설치', () => {
     await waitFor(() => expect(screen.getByText(t('setup.done'))).toBeTruthy());
   });
 
+  // QA36: 0.30.9 미만 Ollama 는 기본 모델(gemma4:e2b)을 412 로 거절한다. 종전에는 오류가 Ollama 의 영어 사유,
+  // 힌트는 "디스크 공간과 네트워크 확인" 이었고, "다시 시도" 는 Ollama 를 올리지 않은 채 같은 받기만 되풀이했다.
+  describe('오래된 Ollama 라서 모델을 받지 못하면', () => {
+    const outdated = {
+      success: false,
+      error: 'pull model manifest: 412: The model you are attempting to pull requires a newer version of Ollama.',
+      errorKey: 'pullNeedsNewerOllama',
+      errorParams: { detail: 'pull model manifest: 412: The model you are attempting to pull requires a newer version of Ollama. (exit code: 1)' },
+    };
+
+    it('Ollama 를 업데이트하라고 알리고, 디스크 · 네트워크 힌트는 내지 않는다', async () => {
+      ollamaMock.pullModel.mockResolvedValueOnce(outdated);
+      const user = userEvent.setup();
+      render(<OllamaSetupWizard />);
+
+      await user.click(screen.getByText(t('setup.start')));
+
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toContain('Ollama');
+      expect(alert.textContent).toContain('업데이트');
+      expect(alert.textContent).not.toContain('requires a newer version');
+      expect(screen.queryByText(t('setup.hint.pullFail'))).toBeNull();
+      expect(screen.getByText(t('setup.hint.ollamaOutdated'))).toBeTruthy();
+      expect(t('setup.hint.ollamaOutdated')).toContain('ollama.com/download');
+    });
+
+    it('최신 Ollama 를 받는 길을 연다 — 누르면 Ollama 내려받기 쪽이 열린다', async () => {
+      ollamaMock.pullModel.mockResolvedValueOnce(outdated);
+      const user = userEvent.setup();
+      render(<OllamaSetupWizard />);
+
+      await user.click(screen.getByText(t('setup.start')));
+      await user.click(await screen.findByRole('button', { name: t('setup.updateOllama') }));
+
+      expect(window.electronAPI.openExternal).toHaveBeenCalledWith('https://ollama.com/download');
+    });
+
+    it('다른 받기 실패에는 종전 힌트 그대로, 업데이트 버튼은 없다', async () => {
+      ollamaMock.pullModel.mockResolvedValueOnce({
+        success: false, error: '모델 다운로드 실패 (exit code: 1)', errorKey: 'pullFailed', errorParams: { detail: 'exit code: 1' },
+      });
+      const user = userEvent.setup();
+      render(<OllamaSetupWizard />);
+
+      await user.click(screen.getByText(t('setup.start')));
+
+      await screen.findByRole('alert');
+      expect(screen.getByText(t('setup.hint.pullFail'))).toBeTruthy();
+      expect(screen.queryByRole('button', { name: t('setup.updateOllama') })).toBeNull();
+    });
+
+    it('다시 시도가 다른 단계에서 실패하면 업데이트 안내를 남기지 않는다', async () => {
+      ollamaMock.pullModel.mockResolvedValueOnce(outdated);
+      const user = userEvent.setup();
+      render(<OllamaSetupWizard />);
+
+      await user.click(screen.getByText(t('setup.start')));
+      await screen.findByRole('button', { name: t('setup.updateOllama') });
+      // 업데이트하다 Ollama 가 꺼진 채로 다시 시도한 경우 — 이번 실패의 처방은 "Ollama 시작" 이다
+      ollamaMock.getStatus.mockResolvedValue({ installed: true, running: false, models: [] });
+      await user.click(screen.getByText(t('common.retry')));
+
+      await waitFor(() => expect(screen.getByText(t('setup.hint.notRunning'))).toBeTruthy());
+      expect(screen.queryByText(t('setup.hint.ollamaOutdated'))).toBeNull();
+      expect(screen.queryByRole('button', { name: t('setup.updateOllama') })).toBeNull();
+    });
+  });
+
   it('R43 F4: 최종 listModels 일시 실패(빈 배열) 시 1회 재조회로 거짓 실패를 거른다', async () => {
     // 1차(설치 전 검사) [], pull 후 최종 검증 1차 [] → 재조회에서 정상 목록
     ollamaMock.listModels.mockReset();
