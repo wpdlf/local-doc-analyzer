@@ -300,6 +300,25 @@ function dropPlainBesideBold(outline: RawHeading[]): RawHeading[] {
 }
 
 /**
+ * 굵은 라벨 목록 바로 위의 머리말(`다음은 문서의 핵심 내용입니다:` · `Here are the key points:`)을 버린다(QA36).
+ * 굵은 구획이 없으면 꾸밈 없는 구획 이름을 읽게 된 뒤(v1.13.2), 이 머리말이 굵은 라벨들을 전부 거느린 유일한 루트가 됐다
+ * (v1.13.1 은 라벨들이 루트였다). 대화체 제거(use-summarize)를 통과하는 머리말이 여럿이다.
+ *
+ * 꾸밈 없는 구획이 **하나뿐**이고, 읽는 범위(`from` 부터)의 첫 비어 있지 않은 줄이며, 굵은 라벨이 있을 때만 머리말로 본다.
+ *  - 하나뿐: 구획이 둘 이상이면 첫 줄도 나란한 구획 이름이다(`Key concepts:` · `Main content:`).
+ *  - 굵은 라벨: 라벨까지 꾸밈 없는 요약(영어 `Key concepts:` · `Term: …`)에서는 첫 줄도 구획 이름이다 — 그 트리는 그대로다.
+ * 버려도 잃는 것은 노드 하나다 — 그 아래 라벨들이 한 단계 올라와 v1.13.1 의 모양이 된다.
+ */
+function dropPreamble(outline: RawHeading[], lines: string[], from: number): RawHeading[] {
+  const sections = outline.filter((h) => h.role === 'section');
+  const first = sections[0];
+  if (sections.length !== 1 || !first?.plain) return outline;
+  if (!outline.some((h) => h.role === 'label' && !h.plain)) return outline;
+  for (let i = from; i < first.line; i++) if (lines[i]!.trim()) return outline;
+  return outline.filter((h) => h !== first);
+}
+
+/**
  * 코드펜스를 (선택적으로) 건너뛰며 구조 줄 수집. 어떤 줄이 구조 줄인지는 `read` 가 정한다.
  * respectFences=true 로 1차 수집하되 EOF 에서 펜스가 안 닫혔으면(danglingFence) 호출측이
  * respectFences=false 로 재수집한다(QA15 A/B-MED: 미닫힌 stray 펜스가 이후 모든 heading 을 삼켜
@@ -360,7 +379,8 @@ export function parseSummaryToTree(markdown: string): SummaryTreeNode[] {
     const only = atx[0];
     const read = collectOutline(lines, outlineReader);
     // 굵은 것이 있는지는 실제로 읽는 범위(제목 하나의 뒤쪽)에서만 따진다 — 앞쪽 파트별 요약의 꾸밈은 상관없다.
-    const outline = dropPlainBesideBold(only ? read.filter((b) => b.line > only.line) : read);
+    const from = only ? only.line + 1 : 0;
+    const outline = dropPreamble(dropPlainBesideBold(read.filter((b) => b.line >= from)), lines, from);
     heads = only ? [only, ...outline.map((b) => ({ ...b, level: only.level + b.level }))] : outline;
   }
   if (heads.length === 0) return [];

@@ -539,6 +539,46 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
       expect(titles(t[1]!.children)).toEqual(['Overview', 'Rate limits']);
     });
 
+    // QA36: 굵은 라벨 요약의 머리말 줄이 유일한 루트가 됐다(v1.13.1 은 라벨들이 루트였다). 대화체 제거를 통과하는 머리말들이다.
+    it.each([
+      '다음은 문서의 핵심 내용입니다:',
+      '다음은 주요 내용입니다:',
+      '이 문서의 주요 내용은 다음과 같습니다:',
+      'Here is a summary of the key points from the document:',
+      'Here are the key points:',
+    ])('굵은 라벨 목록 바로 위의 첫 줄은 머리말이다 — 구획으로 읽지 않는다: %s', (preamble) => {
+      const t = parseSummaryToTree(md(preamble, '', '- **속도 제한**: 분당 120개[p.2].', '- **인증**: 키가 필요하다[p.1].'));
+      expect(titles(t)).toEqual(['속도 제한', '인증']);
+      expect(t.map((n) => n.page)).toEqual([2, 1]);
+    });
+
+    it('제목 헤딩 하나 아래의 머리말도 같다 — 첫 줄은 헤딩 뒤에서 센다', () => {
+      const t = parseSummaryToTree(md('## 문서 요약', '', 'Here are the key points:', '1.  **Overview**: JSON over HTTPS [p.1].', '2.  **Rate limits**: 120 requests per minute [p.3].'));
+      expect(titles(t)).toEqual(['문서 요약']);
+      expect(titles(t[0]!.children)).toEqual(['Overview', 'Rate limits']);
+    });
+
+    it('꾸밈 없는 구획이 둘 이상이면 첫 줄도 구획이다 — 굵은 라벨이 첫 구획 아래에 있어도', () => {
+      const t = parseSummaryToTree(md(
+        'Key concepts:', '1.  **API key**: Needed for every call [p.1].', '',
+        'Main content:', '1.  **Overview**: JSON over HTTPS [p.1].',
+      ));
+      expect(titles(t)).toEqual(['Key concepts', 'Main content']);
+      expect(titles(t[0]!.children)).toEqual(['API key']);
+    });
+
+    it('첫 줄이 아닌 꾸밈 없는 구획은 머리말이 아니다', () => {
+      const t = parseSummaryToTree(md('The API is versioned by date.', '', 'Key points:', '- **Rate limits**: 120 requests per minute [p.3].'));
+      expect(titles(t)).toEqual(['Key points']);
+      expect(titles(t[0]!.children)).toEqual(['Rate limits']);
+    });
+
+    it('라벨이 꾸밈 없으면 첫 줄도 구획이다 — 영어 꾸밈 없는 요약의 트리는 그대로', () => {
+      const t = parseSummaryToTree(md('Key concepts:', '*   Active member: A member who borrowed a title[p.2].'));
+      expect(titles(t)).toEqual(['Key concepts']);
+      expect(titles(t[0]!.children)).toEqual(['Active member']);
+    });
+
     // 긴 문서: 파트별 요약은 굵게 쓰고 통합 요약만 맨 글씨로 쓴 경우. 읽지 않는 앞쪽의 꾸밈이 뒤쪽을 막으면 안 된다.
     it('제목 하나 앞쪽(파트별 요약)의 굵은 글씨는 뒤쪽 판정에 끼지 않는다', () => {
       const t = parseSummaryToTree(md(
