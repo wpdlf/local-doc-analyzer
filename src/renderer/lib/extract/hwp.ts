@@ -6,7 +6,7 @@
  * 셀 안 표는 평탄화, 글상자는 호스트 문단 뒤 블록, 수식은 `[수식: …]`, 머리말·각주·숨은 설명은 제외.
  */
 import { paginate, type Block } from './paginate';
-import { toGfmTable, placeGridCells, gridExtent, type GridCell } from './table';
+import { toGfmTable, placeGridCells, gridExtent, MAX_DOC_GRID_CELLS, type GridCell } from './table';
 import { MAX_PAGE_COUNT } from '../pdf-parser';
 import type { ContainerIndex, Extractor, ExtractedDoc, ExtractedHeading, ExtractOptions } from './types';
 import { HWP_FORMAT_ID, SUPPORTED_LABEL } from '../../../shared/document-formats';
@@ -39,7 +39,17 @@ const PICTURE_BIN_ID_OFFSET = 71;
 /** 본문 내용을 담는 컨트롤 — 나머지(구역·단 정의, 머리말·꼬리말, 각주·미주, 숨은 설명, 필드…)는 본문이 아니다. */
 const CONTENT_CTRLS = new Set(['tbl ', 'gso ', 'eqed']);
 
-type TableText = (ctrl: HwpRecord, depth: number) => string;
+/**
+ * 문서 하나를 읽는 동안 함께 쓰는 것 — 양보 지점(표·셀·글상자 문단마다 시간으로 양보하고 취소를 본다)과 문서
+ * 전체 격자 칸 예산(table.ts MAX_DOC_GRID_CELLS). QA36: 최상위 문단 하나에 표 450개를 넣은 4KB .hwp 가 양보 없이
+ * 13.7초를 잡고 10ms 취소를 무시한 채 성공을 냈다 — 표 처리를 비동기로 바꿔 안에서도 양보한다.
+ */
+interface ReadCtx {
+  pace: Pace;
+  grid: { remaining: number };
+}
+
+type TableText = (ctrl: HwpRecord, depth: number, ctx: ReadCtx) => Promise<string>;
 
 function hasSignature(header: Uint8Array | null): header is Uint8Array {
   if (!header || header.length < SIGNATURE.length) return false;
@@ -102,7 +112,7 @@ interface ParaOut {
   pics: { binId: number; part: number }[];
 }
 
-function readParagraph(para: HwpRecord, depth: number, tableText: TableText): ParaOut {
+async function readParagraph(para: HwpRecord, depth: number, tableText: TableText, ctx: ReadCtx): Promise<ParaOut> {
   const out: ParaOut = { parts: [], boxes: [], pics: [] };
   let buf = '';
   // 수식 뒤 글자가 공백 없이 붙어 있으면 한 칸 띄운다(hwpx 와 같다).
@@ -124,13 +134,13 @@ function readParagraph(para: HwpRecord, depth: number, tableText: TableText): Pa
     if (q) q.push(c); else byId.set(id, [c]);
   }
   const cursor = new Map<string, number>();
-  const handle = (ctrl: HwpRecord) => {
+  const handle = async (ctrl: HwpRecord) => {
     used.add(ctrl);
     switch (ctrlIdAt(ctrl.data, 0)) {
       case 'tbl ': {
         flush();
         for (const binId of picturesIn(ctrl)) out.pics.push({ binId, part: out.parts.length });
-        const tb = tableText(ctrl, depth + 1);
+        const tb = await tableText(ctrl, depth + 1, ctx);
         if (tb) out.parts.push(tb);
         break;
       }
@@ -161,10 +171,10 @@ function readParagraph(para: HwpRecord, depth: number, tableText: TableText): Pa
     const q = byId.get(seg.id);
     const at = cursor.get(seg.id) ?? 0;
     const ctrl = q?.[at];
-    if (ctrl) { cursor.set(seg.id, at + 1); handle(ctrl); }
+    if (ctrl) { cursor.set(seg.id, at + 1); await handle(ctrl); }
   }
   // 본문에 자리표시가 없던 컨트롤(비표준 작성기)도 잃지 않는다 — 문단 끝에서 처리한다.
-  for (const ctrl of ctrls) if (!used.has(ctrl)) handle(ctrl);
+  for (const ctrl of ctrls) if (!used.has(ctrl)) await handle(ctrl);
   flush();
   return out;
 }
@@ -192,16 +202,18 @@ function plainTextWithPics(nodes: HwpRecord[]): { text: string; pics: number[] }
 }
 
 /** 셀·글상자 문단들 → 한 덩어리 텍스트(문단은 줄바꿈) + 그 안의 그림(hwpx containerText 와 같은 규칙). */
-function containerText(paras: HwpRecord[], depth: number, tableText: TableText): { text: string; pics: number[] } {
+async function containerText(paras: HwpRecord[], depth: number, tableText: TableText, ctx: ReadCtx): Promise<{ text: string; pics: number[] }> {
   if (depth > MAX_NEST_DEPTH) return plainTextWithPics(paras);
   const lines: string[] = [];
   const pics: number[] = [];
   for (const para of paras) {
-    const r = readParagraph(para, depth, tableText);
+    const wait = ctx.pace();
+    if (wait) await wait;
+    const r = await readParagraph(para, depth, tableText, ctx);
     lines.push(...r.parts);
     pics.push(...r.pics.map((p) => p.binId));
     for (const box of r.boxes) {
-      const nested = containerText(box, depth + 1, tableText);
+      const nested = await containerText(box, depth + 1, tableText, ctx);
       lines.push(nested.text);
       pics.push(...nested.pics);
     }
@@ -209,20 +221,28 @@ function containerText(paras: HwpRecord[], depth: number, tableText: TableText):
   return { text: lines.join('\n'), pics };
 }
 
-/** 표 → 직사각형 행렬. 선언 행·열 수는 참고만 하고 셀 주소로 놓는다(gridExtent — R18, QA35 행 축 무상한). */
-function tableGrid(ctrl: HwpRecord, depth: number): string[][] {
+/**
+ * 표 → 직사각형 행렬. 선언 행·열 수는 참고만 하고 셀 주소로 놓는다(gridExtent — R18, QA35 행 축 무상한).
+ * 내놓는 칸은 문서 전체 격자 칸 예산에서 뺀다(QA36).
+ */
+async function tableGrid(ctrl: HwpRecord, depth: number, ctx: ReadCtx): Promise<string[][]> {
   const t = readTable(ctrl);
   // 셀 안 그림은 readParagraph 의 'tbl ' 분기(picturesIn)가 이미 실었다 — 여기서는 텍스트만 쓴다.
-  const cells: GridCell[] = t.cells.map((c) => ({
-    row: c.row, col: c.col, rowSpan: c.rowSpan, colSpan: c.colSpan,
-    text: containerText(c.paras, depth, flattenTableText).text,
-  }));
-  return placeGridCells(cells, gridExtent(cells, 'row', t.rows), gridExtent(cells, 'col', t.cols));
+  const cells: GridCell[] = [];
+  for (const c of t.cells) {
+    const wait = ctx.pace();
+    if (wait) await wait;
+    cells.push({
+      row: c.row, col: c.col, rowSpan: c.rowSpan, colSpan: c.colSpan,
+      text: (await containerText(c.paras, depth, flattenTableText, ctx)).text,
+    });
+  }
+  return placeGridCells(cells, gridExtent(cells, 'row', t.rows), gridExtent(cells, 'col', t.cols), ctx.grid);
 }
 
-function flattenTableText(ctrl: HwpRecord, depth: number): string {
+async function flattenTableText(ctrl: HwpRecord, depth: number, ctx: ReadCtx): Promise<string> {
   if (depth > MAX_NEST_DEPTH) return plainTextWithPics([ctrl]).text;
-  return tableGrid(ctrl, depth)
+  return (await tableGrid(ctrl, depth, ctx))
     .map((row) => row.map((c) => c.replace(/\s+/g, ' ').trim()))
     .filter((row) => row.some((c) => c !== ''))
     .map((row) => row.join(' / '))
@@ -230,9 +250,9 @@ function flattenTableText(ctrl: HwpRecord, depth: number): string {
 }
 
 /** 최상위(본문·글상자)의 표 → GFM 표. */
-function gridTableText(ctrl: HwpRecord, depth: number): string {
-  if (depth > MAX_NEST_DEPTH) return flattenTableText(ctrl, depth);
-  return toGfmTable(tableGrid(ctrl, depth));
+async function gridTableText(ctrl: HwpRecord, depth: number, ctx: ReadCtx): Promise<string> {
+  if (depth > MAX_NEST_DEPTH) return flattenTableText(ctrl, depth, ctx);
+  return toGfmTable(await tableGrid(ctrl, depth, ctx));
 }
 
 /** 본문 구역 스트림 — 번호순(사전순이면 Section10 이 Section2 앞에 온다). */
@@ -291,6 +311,7 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
       // 스트림에서도 생긴다(작은 deflate 뒤의 큰 꼬리는 풀지 않으므로 푼 바이트로는 잡히지 않는다).
       const budget: InflateBudget = { remaining: deps.maxInflateBytes ?? MAX_UNZIPPED_BYTES };
       const pace = createPacer(opts.signal, deps.now ?? (() => performance.now()));
+      const ctx: ReadCtx = { pace, grid: { remaining: MAX_DOC_GRID_CELLS } };
       const decode = async (raw: Uint8Array): Promise<Uint8Array> => {
         chargeRead(raw, budget);
         return compressed ? inflateBudgeted(raw, budget, pace) : raw;
@@ -328,7 +349,7 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
             await yieldToEventLoop();
             throwIfAborted(opts.signal);
           }
-          const r = readParagraph(para, 0, gridTableText);
+          const r = await readParagraph(para, 0, gridTableText, ctx);
           const breakBefore = firstInSection || ((para.data[11] ?? 0) & BREAK_BEFORE_MASK) !== 0;
           firstInSection = false;
           const level = para.data.length >= 10 ? docInfo.outlineLevels.get(u16(para.data, 8)) : undefined;
@@ -345,7 +366,7 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
           }
           // 글상자는 떠 있는 개체 — 쪽 나눔·제목을 만들지 않는다.
           for (const box of r.boxes) {
-            const boxResult = containerText(box, 1, gridTableText);
+            const boxResult = await containerText(box, 1, gridTableText, ctx);
             let boxBlockIndex: number;
             if (boxResult.text.trim()) {
               boxBlockIndex = blocks.length;

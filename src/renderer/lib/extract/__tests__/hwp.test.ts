@@ -9,6 +9,7 @@ import {
   buildHwp, para, table, cell, textBox, picture, groupedPicture, equation, ctrl, serialize, toArrayBuffer, T, type HwpSpec,
 } from '../../../../../test/fixtures/hwp-builder';
 import { emptyBlockBomb } from './helpers/deflate-bomb';
+import { MAX_DOC_GRID_CELLS } from '../table';
 
 const FIT = vi.fn(async (b: Uint8Array) => ({ base64: `b${b[0]}`, width: 100, height: 100, mimeType: 'image/jpeg' as const }));
 const x = createHwpExtractor({ fitImage: FIT });
@@ -93,6 +94,36 @@ describe('표', () => {
     const inner = table(1, 2, [cell(0, 0, '안1'), cell(0, 1, '안2')]);
     const doc = await extract({ sections: [[para(table(1, 1, [{ row: 0, col: 0, paras: [para(['밖 ', inner])] }]))]] });
     expect(doc.units[0]).toContain('밖 안1 / 안2');
+  });
+
+  it('셀이 (0,0)·(780,255) 둘뿐인 표 수십 개 — 781×256 격자로 부풀리지 않고 두 셀 내용은 남긴다 (QA36)', async () => {
+    // 표 450개짜리 4KB .hwp 가 13.7초 · 2.71억 자였다. 표 30개면 수정 전 ~1,800만 자다.
+    const sparse = () => table(781, 256, [cell(0, 0, '처음'), cell(780, 255, '끝')]);
+    const doc = await extract({ sections: [[para(Array.from({ length: 30 }, sparse))]] });
+    const all = doc.units.join('\n');
+    expect(all.length).toBeLessThan(500_000);
+    expect(all.match(/처음/g)).toHaveLength(30);
+    expect(all.match(/끝/g)).toHaveLength(30);
+  });
+
+  it(`문서 전체 격자 칸 예산(${MAX_DOC_GRID_CELLS}) — 큰 병합 셀 표가 많으면 표마다 상한 안이어도 DOC_TOO_LARGE (QA36)`, async () => {
+    const big = () => table(781, 256, [cell(0, 0, '칸', { rowSpan: 781, colSpan: 256 })]); // 표 하나 = 칸 ~20만
+    expect(await failCode(extract({ sections: [[para(Array.from({ length: 6 }, big))]] }))).toBe('DOC_TOO_LARGE');
+    // 예산 안(표 둘)이면 연다
+    await expect(extract({ sections: [[para([big(), big()])]] })).resolves.toBeDefined();
+  });
+
+  it('표 처리 안에서도 양보하고 취소를 본다 — 최상위 문단 하나에 표가 몰려 있어도 (QA36)', async () => {
+    // 시계를 부를 때마다 100ms 가 흐르게 해 양보 지점마다 양보한다. 무압축(flags 0)이라 압축 해제의 양보는 없고,
+    // 문단은 하나라 200개마다의 양보도 없다 — 남는 양보 지점은 표 처리 안뿐이다.
+    let clock = 0;
+    const paced = createHwpExtractor({ fitImage: FIT, now: () => (clock += 100) });
+    const ac = new AbortController();
+    // 구역 시작의 양보가 끝난 **뒤**에 취소가 오도록 타이머를 두 겹으로 건다.
+    const onProgress = (cur: number) => { if (cur === 0) setTimeout(() => setTimeout(() => ac.abort(), 0), 0); };
+    const tables = Array.from({ length: 3 }, (_, i) => table(2, 2, [cell(0, 0, `${i}a`), cell(0, 1, 'b'), cell(1, 0, 'c'), cell(1, 1, 'd')]));
+    const index = indexOf({ flags: 0, sections: [[para(tables)]] });
+    expect(await failCode(paced.extract(index, { extractImages: false, signal: ac.signal, onProgress }))).toBe('ABORTED');
   });
 
   it('중첩이 깊이 상한(16)을 넘어도 던지지 않고 텍스트를 남긴다', async () => {

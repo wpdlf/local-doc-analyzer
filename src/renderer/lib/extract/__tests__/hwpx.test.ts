@@ -296,6 +296,22 @@ describe('hwpx 표 (실물: 가려진 칸은 XML 에 없다)', () => {
     expect(doc.units[0]).toBe('| a |\n| --- |\n| b |');
   });
 
+  // QA36(Important): 셀 (0,0)·(780,255) 둘뿐인 표가 781×256 격자가 되어 1.5KB HWPX 가 6,030만 자였다.
+  it('셀이 덮는 칸에 비해 지나치게 넓은 성긴 표는 격자로 부풀리지 않는다 — 두 셀 내용은 남는다', async () => {
+    const sparse = tbl(781, 256, [tc(0, 0, '처음'), tc(780, 255, '끝')]);
+    const doc = await extract(hwpx([sec(p(run(Array.from({ length: 30 }, () => sparse).join(''))))]));
+    const all = doc.units.join('\n');
+    expect(all.length).toBeLessThan(500_000);
+    expect(all.match(/처음/g)).toHaveLength(30);
+    expect(all.match(/끝/g)).toHaveLength(30);
+  });
+
+  it('문서 전체 격자 칸 예산 — 큰 병합 셀 표가 많으면 표마다 상한 안이어도 DOC_TOO_LARGE', async () => {
+    const big = tbl(781, 256, [tc(0, 0, '칸', 781, 256)]); // 표 하나 = 칸 ~20만
+    await expect(extract(hwpx([sec(p(run(Array.from({ length: 6 }, () => big).join(''))))]))).rejects.toMatchObject({ code: 'DOC_TOO_LARGE' });
+    await expect(extract(hwpx([sec(p(run(big + big)))]))).resolves.toBeDefined();
+  });
+
   // fix-round1(리뷰 지적): MAX_NEST_DEPTH(16) 를 넘는 중첩은 구조를 포기하더라도 텍스트는
   // 잃지 않아야 한다(docx.ts containerText 의 plainText 폴백과 같은 규칙). 이전 코드는 ''
   // 를 돌려줘 마커가 통째로 사라졌다.

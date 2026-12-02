@@ -4,6 +4,7 @@
  * 평문화하면 열 대응이 사라진다(실물 HWPX 주간업무보고: 문단 180 중 표 셀 91).
  * remark-gfm 이 이미 번들에 있어 요약 뷰어·텍스트 뷰어가 표로 렌더한다.
  */
+import { extractFail } from './errors';
 
 function cell(text: string): string {
   // 표 한 줄이 한 행이어야 하므로 줄바꿈을 접고, 파이프는 열 경계를 깨므로 이스케이프한다.
@@ -29,6 +30,21 @@ export const MAX_GRID_CELLS_PER_AXIS = 256;
  */
 export const MAX_GRID_CELLS = 200_000;
 
+/**
+ * 문서 전체 격자 칸 예산 — 표마다 상한(MAX_GRID_CELLS)과 별도로, 한 문서의 모든 표(셀 안 표 포함)가 내놓는 칸
+ * (격자 + 넘친 평문 행 × 폭)의 합계. 넘으면 DOC_TOO_LARGE. QA36: 표마다 상한만 있어 4KB .hwp 의 표 450개가
+ * 칸 9,000만 · 2.71억 자 · 힙 +981MB 였다. 실물 .hwp 는 표 5개 · 44칸이다 — 표마다 상한의 5배를 둔다.
+ */
+export const MAX_DOC_GRID_CELLS = 5 * MAX_GRID_CELLS;
+
+/**
+ * 성긴 표 판정 — 격자 칸 수가 셀이 실제로 덮는 칸(병합 포함)의 SPARSE_SLACK 배를 넘으면 격자를 그 크기로 줄인다.
+ * 정상 표는 셀이 격자를 빈틈없이 덮는다(가려진 칸은 병합 셀이 덮는다 — 실물 HWPX 28개 표 · .hwp 5개 표 전부).
+ * QA36: 셀이 (0,0)·(780,255) 둘뿐인 표가 781×256 격자가 됐다. 작은 표(최대 폭 4행 이하)는 성겨도 그대로 둔다.
+ */
+const SPARSE_SLACK = 4;
+const SPARSE_MIN_AREA = 4 * MAX_GRID_CELLS_PER_AXIS;
+
 export interface GridCell {
   row: number;
   col: number;
@@ -48,15 +64,31 @@ export interface GridCell {
  * (분류 열이 행마다 남아야 "어느 값이 무엇의 값인지" 가 GFM 표에서 유지된다). 겹치면 먼저 놓인
  * 칸이 이긴다 — 손상 파일에서 뒤 셀이 앞 셀을 덮어 내용이 사라지지 않게.
  *
- * 상한(열 MAX_GRID_CELLS_PER_AXIS · 총 칸 MAX_GRID_CELLS)에 걸려 격자에 못 놓은 셀은 버리지 않고,
- * 격자 뒤에 원래 행별로 " / " 로 이은 평문 행(첫 칸)으로 붙인다 — 열 대응은 잃어도 내용은 남는다.
- * 선언된 행·열 수 밖의 좌표(손상)는 상한과 무관하므로 예전처럼 버린다.
+ * 상한(열 MAX_GRID_CELLS_PER_AXIS · 총 칸 MAX_GRID_CELLS · 성긴 표의 덮인 칸 × SPARSE_SLACK)에 걸려 격자에 못
+ * 놓은 셀은 버리지 않고, 격자 뒤에 원래 행별로 " / " 로 이은 평문 행(첫 칸)으로 붙인다 — 열 대응은 잃어도 내용은
+ * 남는다. 선언된 행·열 수 밖의 좌표(손상)는 상한과 무관하므로 예전처럼 버린다.
+ *
+ * budget(문서 전체 격자 칸 예산)을 주면 내놓는 칸(격자 + 넘친 행 × 폭)을 **만들기 전에** 빼고, 넘으면 DOC_TOO_LARGE.
  */
-export function placeGridCells(cells: GridCell[], rowCount: number, colCount: number): string[][] {
+export function placeGridCells(cells: GridCell[], rowCount: number, colCount: number, budget?: { remaining: number }): string[][] {
   const declaredRows = Math.max(0, Math.floor(rowCount) || 0);
   const declaredCols = Math.max(0, Math.floor(colCount) || 0);
   const cols = Math.min(declaredCols, MAX_GRID_CELLS_PER_AXIS);
-  const rows = cols > 0 ? Math.min(declaredRows, Math.floor(MAX_GRID_CELLS / cols)) : Math.min(declaredRows, MAX_GRID_CELLS);
+  // 셀이 덮는 칸 수(병합은 선언 범위 안까지) — 성긴 표는 격자를 이만큼으로 줄이고 먼 셀은 넘친 행으로 보낸다.
+  let covered = 0;
+  for (const cell of cells) {
+    const r0 = Math.floor(cell.row);
+    const c0 = Math.floor(cell.col);
+    if (!(r0 >= 0 && r0 < declaredRows && c0 >= 0 && c0 < declaredCols)) continue;
+    covered += Math.min(Math.max(1, Math.floor(cell.rowSpan) || 1), declaredRows - r0)
+      * Math.min(Math.max(1, Math.floor(cell.colSpan) || 1), declaredCols - c0);
+  }
+  const area = Math.min(MAX_GRID_CELLS, Math.max(SPARSE_MIN_AREA, covered * SPARSE_SLACK));
+  const rows = cols > 0 ? Math.min(declaredRows, Math.floor(area / cols)) : Math.min(declaredRows, area);
+  const charge = (n: number) => {
+    if (budget && (budget.remaining -= n) < 0) extractFail('DOC_TOO_LARGE', 'table cell budget exceeded');
+  };
+  charge(rows * cols);
   const grid: (string | null)[][] = Array.from({ length: rows }, () => Array<string | null>(cols).fill(null));
   const overflow: { row: number; col: number; text: string }[] = [];
   for (const cell of cells) {
@@ -86,6 +118,7 @@ export function placeGridCells(cells: GridCell[], rowCount: number, colCount: nu
       const row = overflow[i]!.row;
       const texts: string[] = [];
       for (; i < overflow.length && overflow[i]!.row === row; i++) texts.push(overflow[i]!.text.replace(/\s+/g, ' ').trim());
+      charge(width);
       const line = Array<string>(width).fill('');
       line[0] = texts.join(' / ');
       out.push(line);

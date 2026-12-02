@@ -1,6 +1,6 @@
 import { parseXml, walk, localName, attr, childrenNamed } from './xml';
 import { paginate, type Block } from './paginate';
-import { toGfmTable, placeGridCells, gridExtent, type GridCell } from './table';
+import { toGfmTable, placeGridCells, gridExtent, MAX_DOC_GRID_CELLS, type GridCell } from './table';
 import { readOcfPackage, readOpf, hasEncryptionData, type OcfPackage } from './ocf';
 import { readOutlineLevels } from './hwpx-header';
 import { MAX_PAGE_COUNT } from '../pdf-parser';
@@ -176,8 +176,14 @@ function intAttr(el: Element | undefined, name: string, fallback: number): numbe
   return Number.isFinite(n) ? n : fallback;
 }
 
-/** 표 → 직사각형 행렬. 셀은 cellAddr 좌표로 놓는다(가려진 칸이 XML 에 없다 — 실물 28개 표 전부). */
-function tableGrid(tbl: Element, depth: number): string[][] {
+/** 문서 전체 격자 칸 예산(table.ts MAX_DOC_GRID_CELLS) — 추출 한 번에 하나. */
+type GridBudget = { remaining: number };
+
+/**
+ * 표 → 직사각형 행렬. 셀은 cellAddr 좌표로 놓는다(가려진 칸이 XML 에 없다 — 실물 28개 표 전부).
+ * 내놓는 칸은 문서 전체 격자 칸 예산에서 뺀다(QA36 — 표마다 상한만으로는 표 수만큼 곱해졌다).
+ */
+function tableGrid(tbl: Element, depth: number, grid: GridBudget): string[][] {
   const trs = childrenNamed(tbl, 'tr');
   const cells: GridCell[] = [];
   let maxCol = 0;
@@ -194,18 +200,18 @@ function tableGrid(tbl: Element, depth: number): string[][] {
       // 이 그림들은 이미 readParagraph 의 tbl 분기(표 전체를 훑는 raw walk)가 imageAt 에
       // 실었다 — 여기서 pics 를 또 쓰면 같은 참조가 두 번 들어가 unitIndex 선점 순서(첫 항목이
       // 이긴다)가 흔들린다. 그래서 text 만 쓴다.
-      const text = sl ? containerText(sl, depth, flattenTableText).text : '';
+      const text = sl ? containerText(sl, depth, (inner, d) => flattenTableText(inner, d, grid)).text : '';
       cells.push({ row, col, rowSpan: Math.max(1, intAttr(span, 'rowSpan', 1)), colSpan, text });
       nextCol = col + colSpan;
       maxCol = Math.max(maxCol, nextCol);
     }
   }
-  return placeGridCells(cells, gridExtent(cells, 'row', intAttr(tbl, 'rowCnt', trs.length)), gridExtent(cells, 'col', intAttr(tbl, 'colCnt', maxCol)));
+  return placeGridCells(cells, gridExtent(cells, 'row', intAttr(tbl, 'rowCnt', trs.length)), gridExtent(cells, 'col', intAttr(tbl, 'colCnt', maxCol)), grid);
 }
 
-function flattenTableText(tbl: Element, depth: number): string {
+function flattenTableText(tbl: Element, depth: number, grid: GridBudget): string {
   if (depth > MAX_NEST_DEPTH) return plainText(tbl);
-  return tableGrid(tbl, depth)
+  return tableGrid(tbl, depth, grid)
     .map((row) => row.map((c) => c.replace(/\s+/g, ' ').trim()))
     .filter((row) => row.some((c) => c !== ''))
     .map((row) => row.join(' / '))
@@ -213,9 +219,9 @@ function flattenTableText(tbl: Element, depth: number): string {
 }
 
 /** 최상위(본문·글상자)의 표 → GFM 표. */
-function gridTableText(tbl: Element, depth: number): string {
-  if (depth > MAX_NEST_DEPTH) return flattenTableText(tbl, depth);
-  return toGfmTable(tableGrid(tbl, depth));
+function gridTableText(tbl: Element, depth: number, grid: GridBudget): string {
+  if (depth > MAX_NEST_DEPTH) return flattenTableText(tbl, depth, grid);
+  return toGfmTable(tableGrid(tbl, depth, grid));
 }
 
 function bodySections(zip: ZipIndex, pkg: OcfPackage | null): string[] {
@@ -266,7 +272,6 @@ export interface HwpxExtractorDeps {
 }
 
 export function createHwpxExtractor(deps: HwpxExtractorDeps = {}): Extractor {
-  const tableText = deps.tableText ?? gridTableText;
   const fit = deps.fitImage ?? fitImage;
   return {
     id: HWPX_FORMAT_ID,
@@ -276,6 +281,8 @@ export function createHwpxExtractor(deps: HwpxExtractorDeps = {}): Extractor {
     extract: async (zip: ZipIndex, opts: ExtractOptions): Promise<ExtractedDoc> => {
       throwIfAborted(opts.signal);
       if (hasEncryptionData(zip)) extractFail('DOC_ENCRYPTED', 'encrypted hwpx');
+      const grid: GridBudget = { remaining: MAX_DOC_GRID_CELLS };
+      const tableText = deps.tableText ?? ((tbl: Element, depth: number) => gridTableText(tbl, depth, grid));
 
       // QA35: container.xml 이 없거나 깨지면 pkg 가 null 이 되어 그림 참조(binaryItemIDRef →
       // manifest)를 풀 수 없었고 그림이 **조용히 0개**가 됐다. 한글이 늘 쓰는 관례 경로의 OPF 를
