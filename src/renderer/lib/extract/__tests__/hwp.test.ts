@@ -260,6 +260,22 @@ describe('거절 · 손상 · 상한', () => {
     await expect(small.extract(openCfb(toArrayBuffer(one.bytes)), { extractImages: false })).resolves.toBeDefined();
   });
 
+  it('레코드 수 증폭 — 크기 0 레코드가 많은 구역·DocInfo 는 레코드 비용으로 DOC_TOO_LARGE (QA36)', async () => {
+    // 문단 하나 아래 크기 0 자식 2만 개: 풀면 80KB 뿐이라 바이트로는 2MB 상한 안이다. 레코드당 비용을 세지 않으면
+    // 통과하고, 실제 공격(같은 모양 100만 개 = 7KB .hwp)은 힙을 수백 MB 늘렸다.
+    const zeros = Array.from({ length: 20_000 }, () => ({ tag: T.PARA_CHAR_SHAPE, data: new Uint8Array(0) }));
+    const body = serialize([{ ...para('본문'), children: [...para('본문').children!, ...zeros] }]);
+    const small = createHwpExtractor({ fitImage: FIT, maxInflateBytes: 2_000_000 });
+    expect(await failCode(small.extract(indexOf({ sections: [[para('x')]], override: { 'BodyText/Section0': deflateSync(body) } }), { extractImages: false })))
+      .toBe('DOC_TOO_LARGE');
+    const info = serialize(zeros);
+    expect(await failCode(small.extract(indexOf({ sections: [[para('x')]], override: { DocInfo: deflateSync(info) } }), { extractImages: false })))
+      .toBe('DOC_TOO_LARGE');
+    // 같은 구역도 기본 예산(300MB)이면 연다 — 상한은 레코드 ~120만 개 수준이다
+    await expect(x.extract(indexOf({ sections: [[para('x')]], override: { 'BodyText/Section0': deflateSync(body) } }), { extractImages: false }))
+      .resolves.toMatchObject({ units: ['본문'] });
+  });
+
   it('무압축 그림도 같은 예산으로 센다', async () => {
     const pic = new Uint8Array(80_000).fill(7);
     const spec: HwpSpec = { flags: 0, bins: [{ id: 1, ext: 'jpg', bytes: pic }], sections: [[para(['본문', picture(1)])]] };

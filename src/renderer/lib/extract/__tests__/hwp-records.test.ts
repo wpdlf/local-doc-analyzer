@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { deflateRawSync } from 'node:zlib';
 import { deflateSync, Inflate } from 'fflate';
-import { TAG, parseRecords, buildTree, inflateBudgeted, readParaText, ctrlIdAt, stripPua } from '../hwp-records';
+import { TAG, RECORD_COST, parseRecords, buildTree, inflateBudgeted, readParaText, ctrlIdAt, stripPua } from '../hwp-records';
 import { T, serialize, para, table, cell } from '../../../../../test/fixtures/hwp-builder';
 
 const codeOf = (fn: () => unknown): string => {
@@ -54,6 +54,18 @@ describe('레코드 분해', () => {
     const b = serialize([{ tag: T.PARA_TEXT, data: new Uint8Array(10) }]);
     expect(codeOf(() => parseRecords(b.slice(0, 8)))).toBe('DOC_CORRUPT');
     expect(codeOf(() => parseRecords(b.slice(0, 2)))).toBe('DOC_CORRUPT');
+  });
+
+  it('레코드마다 고정 비용(RECORD_COST)을 예산에서 뺀다 — 크기 0 레코드 수로 메모리를 부풀리면 DOC_TOO_LARGE (QA36)', () => {
+    // 크기 0 레코드는 4바이트라 deflate 로 ~1000:1 이다. 푼 바이트만 세면 300MB 예산 안에서 레코드가 수천만 개가
+    // 되어(레코드당 힙 ~213B) 렌더러가 OOM 으로 죽었다.
+    const zeroRecords = (n: number) => serialize(Array.from({ length: n }, () => ({ tag: T.PARA_CHAR_SHAPE, data: new Uint8Array(0) })));
+    const ok = { remaining: 100 * RECORD_COST };
+    expect(parseRecords(zeroRecords(100), ok)).toHaveLength(100);
+    expect(ok.remaining).toBe(0);
+    expect(codeOf(() => parseRecords(zeroRecords(101), { remaining: 100 * RECORD_COST }))).toBe('DOC_TOO_LARGE');
+    // 4만 개(160KB)는 바이트로는 1MB 예산의 16% 지만 레코드 비용은 ~10MB 다
+    expect(codeOf(() => parseRecords(zeroRecords(40_000), { remaining: 1_000_000 }))).toBe('DOC_TOO_LARGE');
   });
 
   it('레벨이 건너뛰어도(손상) 가장 가까운 얕은 조상에 붙는다', () => {

@@ -276,7 +276,7 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
       };
 
       const docInfoRaw = index.bytes('DocInfo') ?? extractFail('DOC_CORRUPT', 'DocInfo missing');
-      const docInfo = readDocInfo(parseRecords(decode(docInfoRaw)));
+      const docInfo = readDocInfo(parseRecords(decode(docInfoRaw), budget));
 
       const sections = sectionStreams(index);
       if (sections.length === 0) {
@@ -298,7 +298,8 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
         throwIfAborted(opts.signal);
         const raw = index.bytes(path) ?? extractFail('DOC_CORRUPT', `${path} missing`);
         // 구역 하나라도 깨지면 여기서 던진다 — 일부만 조용히 빠진 문서를 내지 않는다(설계 H4).
-        const paras = buildTree(parseRecords(decode(raw))).filter((r) => r.tag === TAG.PARA_HEADER);
+        // 레코드 수도 같은 예산이다(RECORD_COST) — 크기 0 레코드로 메모리를 부풀리는 구역은 여기서 DOC_TOO_LARGE.
+        const paras = buildTree(parseRecords(decode(raw), budget)).filter((r) => r.tag === TAG.PARA_HEADER);
         let firstInSection = si > 0;
         for (const para of paras) {
           processed += 1;

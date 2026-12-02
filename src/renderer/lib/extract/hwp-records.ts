@@ -43,11 +43,24 @@ export function readUtf16(b: Uint8Array, o: number, count: number): string {
   return s;
 }
 
-/** 레코드 헤더(u32): tag bit0-9 · level bit10-19 · size bit20-31(0xFFF 면 다음 u32 가 크기). */
-export function parseRecords(bytes: Uint8Array): HwpRecord[] {
+/**
+ * 레코드 하나가 힙에 차지하는 크기의 근사(바이트) — 객체 + data 뷰(subarray) + children 배열. 실측 213B(Node 24,
+ * 크기 0 레코드 100만 개)를 올려 잡았다. QA36: 크기 0 레코드는 4바이트라 deflate 로 ~1000:1 이고, 푼 바이트만
+ * 세면 300MB 예산 안에서 레코드가 수천만 개가 되어(31KB 스트림 → 힙 1GB) 렌더러가 OOM 으로 죽었다. 레코드도
+ * 같은 예산에서 빼므로 예산이 곧 메모리 상한이고, 레코드 수는 문서 전체 ~120만 개로 묶인다. 실물 .hwp 는
+ * DocInfo 를 합쳐 386개(레코드당 25B)라 비용은 ~0.1MB 다.
+ */
+export const RECORD_COST = 256;
+
+/**
+ * 레코드 헤더(u32): tag bit0-9 · level bit10-19 · size bit20-31(0xFFF 면 다음 u32 가 크기).
+ * budget 을 주면 레코드마다 RECORD_COST 를 빼고, 넘으면 다 만들기 전에 DOC_TOO_LARGE.
+ */
+export function parseRecords(bytes: Uint8Array, budget?: InflateBudget): HwpRecord[] {
   const out: HwpRecord[] = [];
   let p = 0;
   while (p < bytes.length) {
+    if (budget && (budget.remaining -= RECORD_COST) < 0) extractFail('DOC_TOO_LARGE', 'record count exceeded');
     if (p + 4 > bytes.length) extractFail('DOC_CORRUPT', 'truncated record header');
     const h = u32(bytes, p);
     p += 4;
