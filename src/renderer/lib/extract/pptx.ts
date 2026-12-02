@@ -116,7 +116,7 @@ export interface PresentationIndex {
 /**
  * `presentation.xml` → 슬라이드 순서(루트 **직계** `sldIdLst`) + p14 섹션.
  *
- * R4(컨트롤러 판정): happy-dom 20.10.6 은 `<p:sldId id="256" r:id="rId2"/>` 처럼 **무접두 동명
+ * R4(컨트롤러 판정): happy-dom(20.10.6 · 21.0.4)은 `<p:sldId id="256" r:id="rId2"/>` 처럼 **무접두 동명
  * 속성(`id`)이 접두 속성(`r:id`) 앞에 오면 뒤의 r:id 를 조용히 버린다**(실제 PowerPoint 파일이
  * 쓰는 순서라 실물에서 그대로 재현된다). 그래서 DOM 을 거치지 않고 태그 텍스트를 읽는다.
  *

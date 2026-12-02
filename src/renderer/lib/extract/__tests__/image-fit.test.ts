@@ -169,15 +169,43 @@ describe('BMP (P4 — HWPX 본문 그림의 다수)', () => {
   });
 });
 
-/** 최소 GIF 헤더: 'GIF87a'/'GIF89a' + 논리 화면 너비(6)·높이(8) uint16 LE. */
-function gifHeader(width: number, height: number, version: '87a' | '89a' = '89a'): Uint8Array {
-  const b = new Uint8Array(13);
-  b.set([0x47, 0x49, 0x46, ...Array.from(version, (c) => c.charCodeAt(0))]);
-  const v = new DataView(b.buffer);
-  v.setUint16(6, width, true);
-  v.setUint16(8, height, true);
-  return b;
+const le16 = (v: number): number[] => [v & 255, (v >> 8) & 255];
+
+/**
+ * 최소 GIF: 'GIF87a'/'GIF89a' + 논리 화면 서술자(너비(6)·높이(8) uint16 LE) + [전역 색표] + [확장 블록들] +
+ * 첫 이미지 서술자(0x2C, 왼쪽 · 위 · 너비 · 높이) + 최소 이미지 데이터 + 끝(0x3B).
+ * QA36: 종전 헬퍼는 13바이트(화면 서술자까지)뿐이었다 — probeImage 가 그 13바이트만 봤기 때문이다.
+ */
+function gif(opts: {
+  screen: [number, number];
+  frame?: [left: number, top: number, width: number, height: number];
+  version?: '87a' | '89a';
+  gctBits?: number;
+  extensions?: number[][];
+  noImage?: boolean;
+}): Uint8Array {
+  const [sw, sh] = opts.screen;
+  const b: number[] = [0x47, 0x49, 0x46, ...Array.from(opts.version ?? '89a', (c) => c.charCodeAt(0))];
+  b.push(...le16(sw), ...le16(sh), opts.gctBits !== undefined ? 0x80 | opts.gctBits : 0, 0, 0);
+  if (opts.gctBits !== undefined) b.push(...new Array(3 * (1 << (opts.gctBits + 1))).fill(9));
+  for (const ext of opts.extensions ?? []) b.push(...ext);
+  if (!opts.noImage) {
+    const [l, t, fw, fh] = opts.frame ?? [0, 0, sw, sh];
+    b.push(0x2c, ...le16(l), ...le16(t), ...le16(fw), ...le16(fh), 0);
+    b.push(2, 2, 0x4c, 0x01, 0); // LZW 최소 부호 2 · 데이터 하위 블록 하나 · 끝
+  }
+  b.push(0x3b);
+  return Uint8Array.from(b);
 }
+
+function gifHeader(width: number, height: number, version: '87a' | '89a' = '89a'): Uint8Array {
+  return gif({ screen: [width, height], version });
+}
+
+/** 그래픽 제어 확장(0x21 0xF9) · 응용 확장(NETSCAPE2.0 반복) · 주석 확장(하위 블록 둘) */
+const GCE = [0x21, 0xf9, 4, 0, 0, 0, 0, 0];
+const NETSCAPE = [0x21, 0xff, 11, ...Array.from('NETSCAPE2.0', (c) => c.charCodeAt(0)), 3, 1, 0, 0, 0];
+const COMMENT = [0x21, 0xfe, 3, 0x61, 0x62, 0x63, 2, 0x2c, 0x2c, 0]; // 하위 블록 안의 0x2C 는 서술자가 아니다
 
 describe('GIF (Vision 분석 대상 — 첫 프레임)', () => {
   it('GIF87a·GIF89a 헤더에서 크기를 읽는다', () => {
@@ -205,6 +233,56 @@ describe('GIF (Vision 분석 대상 — 첫 프레임)', () => {
     expect(codec.reencode).not.toHaveBeenCalled();
   });
 
+  // QA36(Medium): Chromium 은 첫 프레임이 논리 화면보다 크면 캔버스를 프레임까지 넓혀 디코드한다(Electron 44 실측:
+  // 화면 64×64 · 프레임 16000×16000 인 97KB GIF → 16000×16000 비트맵, 렌더러 최대 1058MB). 화면 크기만 보던 probe 는
+  // 64×64 로 읽어 픽셀 상한(MAX_IMAGE_PIXELS)을 그대로 통과시켰다.
+  it('첫 프레임이 화면보다 크면 프레임까지의 크기로 읽는다 — 픽셀 상한을 화면 크기로 우회하지 못한다', async () => {
+    const bomb = gif({ screen: [64, 64], frame: [0, 0, 16000, 16000] });
+    expect(probeImage(bomb)).toEqual({ mimeType: 'image/gif', width: 16000, height: 16000 });
+    const codec = { reencode: vi.fn() };
+    expect(await createImageFitter(codec)(bomb)).toBeNull();
+    expect(codec.reencode, '16000×16000 을 디코드하러 갔다').not.toHaveBeenCalled();
+  });
+
+  it('프레임 위치(왼쪽 · 위)까지 더한다 — max(화면, 위치 + 크기)', () => {
+    expect(probeImage(gif({ screen: [300, 200], frame: [250, 150, 100, 100] })))
+      .toEqual({ mimeType: 'image/gif', width: 350, height: 250 });
+    // 프레임이 화면 안이면 화면 크기 그대로(종전과 같다)
+    expect(probeImage(gif({ screen: [300, 200], frame: [10, 10, 50, 50] })))
+      .toEqual({ mimeType: 'image/gif', width: 300, height: 200 });
+  });
+
+  it('화면이 작아(스페이서처럼 보여도) 프레임이 크면 건너뛰지 않는다', async () => {
+    const codec = stubCodec();
+    const out = await createImageFitter(codec)(gif({ screen: [1, 1], frame: [0, 0, 400, 300] }));
+    expect(out).not.toBeNull();
+    expect(codec.reencode).toHaveBeenCalledWith(expect.anything(), 'image/gif', { width: 400, height: 300 });
+  });
+
+  it('전역 색표와 확장 블록(그래픽 제어 · 응용 · 주석)을 건너뛰고 첫 이미지 서술자를 찾는다', () => {
+    const g = gif({ screen: [64, 64], gctBits: 7, extensions: [NETSCAPE, COMMENT, GCE], frame: [0, 0, 5000, 4000] });
+    expect(probeImage(g)).toEqual({ mimeType: 'image/gif', width: 5000, height: 4000 });
+  });
+
+  it('이미지 서술자가 없는 GIF(그릴 프레임이 없다)는 null', () => {
+    expect(probeImage(gif({ screen: [300, 200], noImage: true }))).toBeNull();
+    expect(probeImage(gif({ screen: [300, 200], extensions: [GCE], noImage: true }))).toBeNull();
+  });
+
+  it('알 수 없는 블록 표지를 만나면 null — 추측하지 않는다', () => {
+    const g = gif({ screen: [300, 200] });
+    g[13] = 0x99; // 이미지 서술자 자리에 쓰레기
+    expect(probeImage(g)).toBeNull();
+  });
+
+  it('확장 블록이 많아도 선형으로 끝난다 — 하위 블록 길이로 건너뛴다(1만 개 GCE)', () => {
+    const exts = Array.from({ length: 10_000 }, () => GCE);
+    const g = gif({ screen: [64, 64], extensions: exts, frame: [0, 0, 900, 700] });
+    const t0 = performance.now();
+    expect(probeImage(g)).toEqual({ mimeType: 'image/gif', width: 900, height: 700 });
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
+
   it('기본 canvasCodec 은 GIF 를 target 없이 받으면 원본을 그대로 돌려주지 않는다', async () => {
     const close = vi.fn();
     vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 300, height: 200, close })));
@@ -227,7 +305,8 @@ describe('probeImage — 잘린 헤더에서도 throw 하지 않는다 (QA35 B05
   });
 
   it('정상 헤더(PNG·JPEG·BMP·GIF)의 모든 접두 조각에서 throw 없이 null 또는 정상 값', () => {
-    for (const full of [pngHeader(300, 200), jpegHeader(640, 480), bmpHeader(300, 200), gifHeader(300, 200)]) {
+    const fullGif = gif({ screen: [300, 200], gctBits: 1, extensions: [NETSCAPE, COMMENT, GCE], frame: [5, 5, 400, 100] });
+    for (const full of [pngHeader(300, 200), jpegHeader(640, 480), bmpHeader(300, 200), gifHeader(300, 200), fullGif]) {
       for (let n = 0; n < full.length; n++) {
         const probe = probeImage(full.subarray(0, n));
         if (probe) {

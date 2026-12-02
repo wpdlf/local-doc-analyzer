@@ -656,9 +656,27 @@ describe('setEnrichedPageTexts idempotent null reset (R32 P2)', () => {
     useAppStore.getState().setEnrichedPageTexts(same);
     expect(useAppStore.getState().enrichedPageTextsVersion).toBe(v1);
 
-    // 다른 reference(같은 내용) 는 의도된 bump (내용 변경 감지가 reference 식별 한계).
-    useAppStore.getState().setEnrichedPageTexts(['p1', 'p2']);
+    // 다른 reference(다른 내용) 는 bump — useRagBuilder 가 새 enrichment 로 재빌드해야 한다.
+    useAppStore.getState().setEnrichedPageTexts(['p1', 'p2 + 새 그림 설명']);
     expect(useAppStore.getState().enrichedPageTextsVersion).toBe(v1 + 1);
+  });
+
+  // QA36(R-1, High): 종전에는 "다른 reference(같은 내용)" 도 의도된 bump 였다(내용 비교 대신 참조
+  // 비교). 그런데 요약은 run 마다 enriched 배열을 **새로 만든다** — 다시 요약하거나 유형만 바꿔도
+  // 버전이 올라 RAG 가 문서 전체를 다시 임베딩했다(클라우드 임베딩이면 실과금, 로컬이면 수 분).
+  it('QA36: 내용이 같은 새 배열은 version 을 올리지 않고 기존 참조를 유지한다', () => {
+    const first = ['p1 [이미지 분석: A]', 'p2'];
+    useAppStore.getState().setEnrichedPageTexts(first);
+    const v = useAppStore.getState().enrichedPageTextsVersion;
+    useAppStore.getState().setEnrichedPageTexts(['p1 [이미지 분석: A]', 'p2']);
+    expect(useAppStore.getState().enrichedPageTextsVersion).toBe(v);
+    // 참조까지 유지해야 useRagBuilder 의 deps(enrichedPageTexts)도 흔들리지 않는다.
+    expect(useAppStore.getState().enrichedPageTexts).toBe(first);
+    // 길이가 다르거나 한 칸이라도 다르면 종전대로 bump.
+    useAppStore.getState().setEnrichedPageTexts(['p1 [이미지 분석: A]']);
+    expect(useAppStore.getState().enrichedPageTextsVersion).toBe(v + 1);
+    useAppStore.getState().setEnrichedPageTexts(['p1 [이미지 분석: B]']);
+    expect(useAppStore.getState().enrichedPageTextsVersion).toBe(v + 2);
   });
 });
 

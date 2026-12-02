@@ -95,6 +95,26 @@ describe('SettingsPanel 수동 pull 취소 (R44 I-1/I-4)', () => {
       expect(screen.getByRole('alert')).toBeTruthy();
     });
   });
+
+  // QA36: 설치 마법사와 같은 키 — 오래된 Ollama 의 거절은 Ollama 의 영어 사유가 아니라 업데이트하라는 안내로 보인다.
+  it('오래된 Ollama 라서 받지 못하면(pullNeedsNewerOllama) Ollama 를 업데이트하라고 알린다', async () => {
+    ollamaMock.pullModel.mockResolvedValueOnce({
+      success: false,
+      error: 'pull model manifest: 412: The model you are attempting to pull requires a newer version of Ollama.',
+      errorKey: 'pullNeedsNewerOllama',
+      errorParams: { detail: 'pull model manifest: 412: The model you are attempting to pull requires a newer version of Ollama. (exit code: 1)' },
+    });
+    const user = userEvent.setup();
+    render(<SettingsPanel />);
+
+    await user.type(screen.getByPlaceholderText(t('settings.modelPlaceholder')), 'gemma4:e2b');
+    await user.click(screen.getByText(t('settings.addModel')));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(t('mainerr.pullNeedsNewerOllama'));
+    expect(alert.textContent).toContain('업데이트');
+    expect(alert.textContent).not.toContain('requires a newer version');
+  });
 });
 
 // 기본 모델을 gemma3 → gemma4:e2b 로 바꾼 뒤: 기존 사용자는 쓰던 gemma3 을 그대로 쓰고 새 모델을 강제로

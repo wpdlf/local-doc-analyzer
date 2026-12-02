@@ -40,6 +40,67 @@ export function geminiModelUrl(model: string, method: string, sse: boolean): str
   return `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:${method}${sse ? '?alt=sse' : ''}`;
 }
 
+/**
+ * Gemini 생각(thinking) 설정 — 모델별 (QA36).
+ *
+ * ## 왜 필요한가
+ * Gemini 의 `maxOutputTokens` 는 **생각 토큰과 답을 합친** 상한이고 생각 토큰도 과금된다. 앱의 기본 모델
+ * gemini-3.5-flash 는 생각이 기본으로 켜져 있어(MEDIUM), 이미지 분석(300)이 생각만 하다 MAX_TOKENS 빈 응답으로
+ * 끝났다 — preflight 가 실패해 문서의 그림을 전부 건너뛴다. OCR · 요약도 같은 상한을 생각에 내줬다.
+ *
+ * ## 모델별 규칙 (공개 문서 확인 2026-12-02 — Vertex AI "Thinking" 페이지의 모델별 표 · Gemini API 레퍼런스의
+ * ThinkingConfig · AI Studio "Thinking" · "Deprecations" 페이지)
+ *   - Gemini 3 이후는 `thinkingLevel`. MINIMAL("가장 적은 생각 — 생각 없이 답하기도 한다")을 받는 모델:
+ *     3.6 Flash · 3.5 Flash · 3.5 Flash-Lite · 3.1 Flash-Lite · 3 Flash(preview). 끌 수는 없고 MINIMAL 이 가장 끈 것에
+ *     가깝다. 3.8 Flash · 3.1 Pro · Gemini 4 는 MINIMAL 을 받지 않는다(LOW 부터).
+ *   - Gemini 2.5 는 `thinkingBudget`. 2.5 Pro 는 128~32,768 이고 **끌 수 없다**(기본 "자동, 최대 8,192").
+ *   - `thinkingBudget` 은 Gemini 3 이후에서 폐기됐다 — "Gemini 3 모델에 쓰면 간헐적으로 400 INVALID_ARGUMENT".
+ *     `thinkingLevel` 을 2.5 이하에 쓰면 400, 둘을 함께 보내도 400.
+ *   - 그런데 **gemini-2.5-pro 요청은 이제 gemini-3.8-flash 로, gemini-3.5-flash 요청은 gemini-3.6-flash 로
+ *     넘겨진다**(Deprecations, 2026-12-01 부터). 그래서 2.5 Pro 에 "최소 예산 128" 을 보내면 실제로는 Gemini 3
+ *     모델이 받아 간헐 400 이 날 수 있고, 생각 수준을 보내면 요청 모델(2.5) 기준으로 400 일 수 있다 — 어느 쪽도
+ *     안전하지 않다. 설정은 싣지 않고 **기본 생각 상한만큼 출력 여유**를 더한다(생각은 지금처럼 과금된다).
+ *     gemini-3.5-flash 는 넘겨지는 3.6 Flash 도 MINIMAL 을 받으므로 문제없다.
+ *
+ * 모르는 모델에는 설정을 싣지 않는다 — 그 모델이 받지 않는 값을 보내면 요청 전체가 400 으로 실패한다.
+ * @internal 테스트 노출용 export
+ */
+export function geminiThinkingPlan(model: string): {
+  thinkingConfig?: { thinkingLevel: 'MINIMAL' };
+  /** 출력 상한에 더할 생각 몫 — 보이는 답의 자리가 다른 프로바이더와 같아지도록. */
+  headroomTokens: number;
+} {
+  if (GEMINI_MINIMAL_THINKING_MODEL_RE.test(model)) {
+    return { thinkingConfig: { thinkingLevel: 'MINIMAL' }, headroomTokens: GEMINI_MINIMAL_THINKING_HEADROOM };
+  }
+  return { headroomTokens: GEMINI_DEFAULT_THINKING_HEADROOM };
+}
+
+/** 문서의 모델별 표에서 thinkingLevel MINIMAL 을 받는다고 확인한 모델(정확한 ID). */
+const GEMINI_MINIMAL_THINKING_MODEL_RE = /^gemini-(?:3-flash-preview|3\.1-flash-lite|3\.5-flash|3\.5-flash-lite|3\.6-flash)$/;
+
+/**
+ * MINIMAL 에서도 생각을 아주 안 하는 것은 보장되지 않는다("가장 적은 생각"). 이미지 분석(300)이 다시 생각에
+ * 다 먹히지 않을 만큼만 둔다 — 쓰지 않으면 과금되지 않는다. 문서에 MINIMAL 의 토큰 수는 없어 판단값이다.
+ * @internal 테스트 노출용 export
+ */
+export const GEMINI_MINIMAL_THINKING_HEADROOM = 1024;
+
+/**
+ * 생각을 조절하지 못하는 모델의 여유 — 2.5 Pro 의 기본 생각 상한("자동, 최대 8,192토큰", Vertex AI 문서).
+ * @internal 테스트 노출용 export
+ */
+export const GEMINI_DEFAULT_THINKING_HEADROOM = 8192;
+
+/** Gemini generationConfig 의 출력 상한 · 생각 설정 — 생성 스트림과 Vision/OCR 이 같은 규칙을 쓴다. */
+function geminiOutputConfig(model: string, visibleMaxTokens: number): Record<string, unknown> {
+  const plan = geminiThinkingPlan(model);
+  return {
+    maxOutputTokens: visibleMaxTokens + plan.headroomTokens,
+    ...(plan.thinkingConfig ? { thinkingConfig: plan.thinkingConfig } : {}),
+  };
+}
+
 /** abort 가능한 sleep — signal 발화 시 즉시 reject 하고 타이머/리스너를 정리한다. */
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -665,6 +726,8 @@ async function generateClaude(
     // 하지 않아 4096 토큰에 잘린 요약이 "완료" 로 커밋됐다(한국어는 토큰당 ~1.5자라 4096토큰
     // ≈ 6,000자로 장문 full 요약에서 실제로 도달한다).
     detectTruncation: (parsed) => parsed.type === 'message_delta' && parsed.delta?.stop_reason === 'max_tokens',
+    // QA36: 스트리밍 분류기가 생성 도중 개입하면 같은 자리에 stop_reason 'refusal' 이 온다 — 그 앞의 본문은 미완이다.
+    detectBlocked: (parsed) => parsed.type === 'message_delta' && parsed.delta?.stop_reason === 'refusal',
     mapHttpError: (status, detail) => mapCloudHttpError('Claude', status, detail),
   }, win);
 }
@@ -703,6 +766,8 @@ async function generateOpenAi(
     checkAuthError: (statusCode) => statusCode === 401,
     // QA30(A-F5): OpenAI 의 잘림 신호는 finish_reason:'length'.
     detectTruncation: (parsed) => parsed.choices?.[0]?.finish_reason === 'length',
+    // QA36: 콘텐츠 필터가 생성 도중 멈추면 finish_reason 'content_filter' — 그 앞의 본문은 미완이다.
+    detectBlocked: (parsed) => parsed.choices?.[0]?.finish_reason === 'content_filter',
     mapHttpError: (status, detail) => mapCloudHttpError('OpenAI', status, detail),
   }, win);
 }
@@ -717,17 +782,19 @@ async function generateGemini(
   win: BrowserWindow,
 ): Promise<void> {
   const { system, user } = splitPrompt(prompt);
+  const model = request.model || 'gemini-3.5-flash';
   const body = JSON.stringify({
     contents: [{ role: 'user', parts: [{ text: user }] }],
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
       temperature: request.temperature ?? 0.3,
-      maxOutputTokens: GENERATE_MAX_OUTPUT_TOKENS,
+      // QA36: 생각 토큰이 같은 상한을 먹으므로 생각 설정과 그 몫의 여유를 함께 싣는다(geminiThinkingPlan).
+      ...geminiOutputConfig(model, GENERATE_MAX_OUTPUT_TOKENS),
     },
   });
 
   return streamRequest(requestId, {
-    url: geminiModelUrl(request.model || 'gemini-3.5-flash', 'streamGenerateContent', true),
+    url: geminiModelUrl(model, 'streamGenerateContent', true),
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -760,6 +827,13 @@ async function generateGemini(
     // (토큰이 나왔으면 과차단 방지를 위해 정상 완료 — net.test.ts 가 그 의도를 고정),
     // MAX_TOKENS 로 잘린 사실은 여기서 따로 추적해 ai:done 페이로드로 표식만 남긴다.
     detectTruncation: (parsed) => parsed.candidates?.[0]?.finishReason === 'MAX_TOKENS',
+    // QA36: STOP(정상) · MAX_TOKENS(위 절단 표식) 가 아닌 종료는 전부 "출력이 끝까지 가지 못했다" 다 —
+    // SAFETY · RECITATION · BLOCKLIST · PROHIBITED_CONTENT · SPII · LANGUAGE · OTHER 등(API 의 FinishReason 정의).
+    // 종전엔 본문 뒤에 오면 차단 사유(detectBlockReason)가 0토큰 분기에서만 소비돼 완성본으로 저장됐다.
+    detectBlocked: (parsed) => {
+      const fr = parsed.candidates?.[0]?.finishReason;
+      return !!fr && fr !== 'STOP' && fr !== 'MAX_TOKENS' && fr !== 'FINISH_REASON_UNSPECIFIED';
+    },
     mapHttpError: (status, detail) => {
       if (status === 400 && /api key/i.test(detail)) {
         return Object.assign(new Error('API 키가 유효하지 않습니다.'), { code: 'API_KEY_INVALID', errorKey: 'apiKeyInvalid' });
@@ -843,6 +917,13 @@ interface StreamConfig {
    * 추적조차 없어, 잘린 요약이 4프로바이더 모두 "완료" 로 커밋됐다.
    */
   detectTruncation?: (parsed: StreamChunk) => boolean;
+  /**
+   * QA36: 프로바이더가 안전 필터 · 인용(저작권) 거부 등으로 출력을 **멈췄는가** — 출력 한도가 아닌 사유.
+   * `detectTruncation` 과 같은 성격의 **표식**이다: 본문이 나온 뒤에 오면 ai:done 메타(`blocked`)로 알리고,
+   * 본문 전에 오면 종전대로 0토큰 판정(BLOCKED/EMPTY_RESPONSE 오류)이 처리한다. 종전엔 본문 뒤의 차단이
+   * 메타 없는 ai:done 이 되어 문장 중간에서 끊긴 요약이 완성본으로 저장됐다.
+   */
+  detectBlocked?: (parsed: StreamChunk) => boolean;
   /**
    * R43 I-1: 4xx 응답 바디 기반 provider 별 에러 매핑 (예: Gemini 400 'API key not valid'
    * → API_KEY_INVALID, 429 → rate limit 안내).
@@ -1043,6 +1124,8 @@ function streamRequest(
         let truncated = false;
         // 생성 도중 컨텍스트 창이 넘쳐 앞쪽 문맥이 밀려났다는 표식(위와 같은 성격).
         let contextOverflowed = false;
+        // QA36: 본문 뒤에 안전 필터 · 거부로 멈췄다는 표식(위와 같은 성격).
+        let stoppedByFilter = false;
 
         const createIdleTimeout = () => setTimeout(() => {
           if (!streamAborted) {
@@ -1091,6 +1174,7 @@ function streamRequest(
           }
           if (config.detectTruncation?.(parsed)) truncated = true;
           if (config.detectContextOverflow?.(parsed)) contextOverflowed = true;
+          if (config.detectBlocked?.(parsed)) stoppedByFilter = true;
         };
 
         res.on('data', (chunk: Buffer) => {
@@ -1201,11 +1285,13 @@ function streamRequest(
           // QA32(A-5): 입력 절단도 같은 자리에서 표면화한다. 두 갈래다 — 요청 시점에 이미 창을
           // 넘은 프롬프트(config.inputOverflow)와, 생성 도중 창이 넘쳐 앞쪽이 밀려난 경우
           // (contextOverflowed — 응답의 토큰 수로만 알 수 있다).
+          // QA36: 본문이 나온 뒤 안전 필터 · 거부로 멈춘 것도 같은 자리에서 표식으로 알린다(나온 본문은 보존).
           const inputTruncated = config.inputOverflow === true || contextOverflowed;
-          if (truncated || inputTruncated) {
+          if (truncated || inputTruncated || stoppedByFilter) {
             const meta: StreamDoneMeta = {
               ...(truncated ? { truncated: true } as const : {}),
               ...(inputTruncated ? { inputTruncated: true } as const : {}),
+              ...(stoppedByFilter ? { blocked: true } as const : {}),
             };
             safeSend('ai:done', requestId, meta);
           } else {
@@ -1312,8 +1398,18 @@ interface VisionConfig {
   prompt: string;
   maxTokens: number;
   timeoutMs: number;
-  sanitize: (text: string) => string;
+  /**
+   * @param truncated 모델이 **출력 상한**(num_predict · max_tokens)에 걸려 끝났는가(QA36). 잘린 사실을 결과에
+   *   남길지는 호출 종류가 정한다 — OCR 은 표식을 남기고, 이미지 분석은 의도된 짧은 상한이라 무시한다.
+   */
+  sanitize: (text: string, truncated: boolean) => string;
 }
+
+/**
+ * 프로바이더별 "출력 상한에 걸려 끝남" 종료 사유 — Ollama `length` · Claude `max_tokens` · OpenAI `length` ·
+ * Gemini `MAX_TOKENS`. 생성 스트림의 detectTruncation 과 같은 판정이다(QA36).
+ */
+const OUTPUT_LIMIT_STOP_REASONS = new Set(['length', 'max_tokens', 'MAX_TOKENS']);
 
 /** 비스트리밍 Vision 응답의 파싱 결과 — 본문과 종료 사유를 분리해 공통 후처리로 넘긴다. */
 interface VisionRaw {
@@ -1370,10 +1466,13 @@ export function parseVisionResponse(
  * sanitize 후 **공백만 남으면** 성공이 아니다. 사유가 있으면 BLOCKED(차단), 없으면
  * EMPTY_RESPONSE. 반대로 본문이 있으면 종료 사유가 비정상(max_tokens/length 등)이어도
  * 정상 반환한다 — 스트리밍이 `net.test.ts` 에서 고정한 "과차단 방지" 판단과 같은 규칙.
+ *
+ * QA36: 다만 출력 상한에 걸린 사실은 sanitize 에 알린다 — 스트리밍이 같은 경우 ai:done 에 `truncated` 를
+ * 싣는 것의 짝이다. 종전엔 그 사실이 여기서 사라져 잘린 OCR 쪽이 완전한 문서 텍스트로 세션에 굳었다.
  * @internal 테스트 노출용 export
  */
-export function finalizeVisionResult(raw: VisionRaw, sanitize: (t: string) => string): string {
-  const sanitized = sanitize(raw.text);
+export function finalizeVisionResult(raw: VisionRaw, sanitize: (t: string, truncated: boolean) => string): string {
+  const sanitized = sanitize(raw.text, raw.blockReason !== null && OUTPUT_LIMIT_STOP_REASONS.has(raw.blockReason));
   if (sanitized.trim()) return sanitized;
   if (raw.blockReason) {
     throw Object.assign(
@@ -1506,6 +1605,7 @@ async function callVision(
     }
     case 'gemini': {
       if (!apiKey) throw new Error('Gemini API 키가 필요합니다.');
+      const geminiModel = model || 'gemini-3.5-flash';
       const body = JSON.stringify({
         contents: [{
           role: 'user',
@@ -1514,11 +1614,12 @@ async function callVision(
             { text: config.prompt },
           ],
         }],
-        generationConfig: { maxOutputTokens: config.maxTokens },
+        // QA36: 이미지 분석(300)은 생각이 상한을 다 먹어 빈 응답으로 끝났다 — 생각 설정과 그 몫의 여유(geminiThinkingPlan).
+        generationConfig: geminiOutputConfig(geminiModel, config.maxTokens),
       });
       // R44: 무료 티어 429 시 지수 백오프 재시도 — 이미지 설명/OCR 페이지 무음 누락 방지
       const result = await retryOn429(
-        () => httpPost(geminiModelUrl(model || 'gemini-3.5-flash', 'generateContent', false), {
+        () => httpPost(geminiModelUrl(geminiModel, 'generateContent', false), {
           'Content-Type': 'application/json',
           'x-goog-api-key': apiKey,
         }, body, config.timeoutMs, signal),
@@ -1562,14 +1663,38 @@ const OCR_PROMPT = '이 이미지는 스캔된 문서의 한 페이지입니다.
  * config.maxTokens 가 전혀 전달되지 않는다 — 로컬 OCR 은 사실상 무제한이고, llava 류의 반복 루프
  * 출력은 이 문자 상한만이 막는다. num_predict 를 걸면 밀도 높은 페이지가 다시 조용히 잘리므로
  * (되돌리려던 결함) 걸지 않고, 이 상한을 유일한 방어선으로 둔다 — 초과 시 마커가 남으므로 무음이 아니다.
+ *
+ * ⚠️ QA36 정정: QA32 가 프로바이더 파리티로 Ollama 에도 `num_predict: 2000` 을 실었고, 위 QA23 이 경고한 그대로
+ * 됐다 — gemma4:e2b 가 합성 한국어 쪽 3,267자를 **3,035자에서** `done_reason: length` 로 끊었고(2/2), 숫자 표는
+ * ~2,300자에서 끊겼다. 클라우드 2000 도 같은 자리다. 그리고 본문이 있으면 정상 반환하는 규칙 때문에 잘린 쪽이
+ * 완전한 텍스트로 저장됐다. 이제 출력 예산은 `OCR_MAX_OUTPUT_TOKENS`(아래)이고, 그래도 상한에 걸리면 이 함수가
+ * 같은 마커를 붙인다(`truncated`). 이 문자 상한은 반복 루프 같은 병리적 응답의 방어선으로 남는다.
  */
 export const OCR_MAX_CHARS = 12000;
 
-export function sanitizeOcrResponse(text: string): string {
+/**
+ * OCR 한 쪽의 출력 예산(토큰) — Ollama `num_predict` · 클라우드 `max_tokens` 공통 (QA36).
+ *
+ * 하한: `OCR_MAX_CHARS` 의 **밀집 한국어**를 담아야 한다. 실측 gemma4:e2b 한국어 OCR 은 2000토큰에 3,035자
+ * (1.52자/토큰)라 12,000자에는 ~7,900토큰이 든다. 숫자 표는 그보다 촘촘하지만(~1.15자/토큰) 한 쪽이 그 길이까지
+ * 가는 일은 드물고, 가더라도 아래 표식이 남는다.
+ * 상한: 렌더러 모델 목록에서 출력 상한이 가장 작은 Claude Haiku 3.5 가 8,192 다 — 넘기면 요청이 400 으로 거부된다.
+ *
+ * Ollama 창과 한 쌍이다(QA33): callVision 이 이 값을 출력 예약으로 `resolveNumCtx` 에 넘기므로 OCR 은 12288 에
+ * 앉는다 — 한국어 요약 기본 경로와 같은 버킷이라 sticky 창(모델 단위)을 더 올리지 않는다. 감시 시간도 그 창에
+ * 비례해 늘어난다(90초 × 3). 바꾸면 `ai-service-net.test.ts` 의 OCR num_ctx 단언이 그 버킷을 다시 본다.
+ */
+export const OCR_MAX_OUTPUT_TOKENS = 8192;
+
+/** 잘림 표식 — 문자 상한 초과(폭주)와 출력 상한 도달(QA36)이 같은 것을 쓴다. */
+const OCR_TRUNCATION_MARKER = '\n\n[...]';
+
+export function sanitizeOcrResponse(text: string, truncated = false): string {
   const cleaned = text.replace(/https?:\/\/\S+/g, '');
-  return cleaned.length > OCR_MAX_CHARS
-    ? cleaned.slice(0, OCR_MAX_CHARS) + '\n\n[...]'
-    : cleaned;
+  if (cleaned.length > OCR_MAX_CHARS) return cleaned.slice(0, OCR_MAX_CHARS) + OCR_TRUNCATION_MARKER;
+  // QA36: 출력 상한에 걸린 쪽은 길이와 무관하게 끝이 잘린 것이다. 공백만 남은 응답은 그대로 둬 빈 응답 판정을 탄다.
+  if (truncated && cleaned.trim()) return cleaned.trimEnd() + OCR_TRUNCATION_MARKER;
+  return cleaned;
 }
 
 export async function analyzeImageForOcr(
@@ -1582,7 +1707,7 @@ export async function analyzeImageForOcr(
   signal?: AbortSignal,
 ): Promise<string> {
   return callVision(
-    { prompt: OCR_PROMPT, maxTokens: 2000, timeoutMs: 90000, sanitize: sanitizeOcrResponse },
+    { prompt: OCR_PROMPT, maxTokens: OCR_MAX_OUTPUT_TOKENS, timeoutMs: 90000, sanitize: sanitizeOcrResponse },
     imageBase64, provider, model, ollamaBaseUrl, apiKey, signal,
   );
 }
@@ -2091,7 +2216,7 @@ ${text}`,
 
 const PROMPTS_JA: LangPrompts = {
   full: (text) => `あなたは文書の分析・要約の専門家です。
-回答は必ず全て日本語で書いてください。原文が韓国語や英語であっても、全ての出力は日本語でなければなりません。
+回答は必ず全て日本語で書いてください。原文が英語や他の言語であっても、全ての出力は日本語でなければなりません。
 
 以下の文書を分析し、構造的に要約してください。
 
@@ -2171,7 +2296,7 @@ ${text}`,
 
 const PROMPTS_ZH: LangPrompts = {
   full: (text) => `你是文档分析和总结的专家。
-你必须用中文撰写全部回答。即使原文是韩语、英语或其他语言，所有输出必须100%使用中文。
+你必须用中文撰写全部回答。即使原文是英语或其他语言，所有输出必须100%使用中文。
 
 请分析并结构化总结以下文档。
 
@@ -2410,6 +2535,61 @@ const CITATION_RULES: Record<string, string> = {
 Example: "Memory leaks occur due to missing backpressure[p.12]. The fix is response.pipe(file)[p.13]."`,
 };
 
+/**
+ * 요약 언어 지시의 **두 번째 자리** — 프롬프트 맨 끝(user 섹션, 문서 뒤)에 그 언어로 한 줄 (QA36).
+ *
+ * 언어 지시는 system 섹션 첫머리에만 있었고 그 뒤로 인용 규칙 · 문서 본문(수천 자)이 이어진다. 요약
+ * 언어를 일본어 · 중국어로 고른 gemma4:e2b 사용자는 본문을 **한국어로** 받았다(각 3/3 — 영어 원문인데도).
+ * 실측(QA36, gemma4:e2b, 같은 프롬프트 3회씩, think:false):
+ *   - zh: 언어 줄의 "即使原文是韩语…" 의 **한국어 언급이 방아쇠**였다 — 빼면 3/3 정상, 그것만 남기면 3/3 재현.
+ *     그래서 ja · zh 언어 줄에서 한국어 언급을 지웠다(PROMPTS_JA · PROMPTS_ZH 의 full).
+ *   - ja: 한국어 언급과 무관하게, 지시가 system 에만 있으면 첫 항목 뒤에 한국어로 넘어갔다.
+ *   - 문서 **뒤**에 그 언어로 한 줄 더 두면 ja · zh 모두 3/3 정상(통합 단계 포함). 영어 한 줄도 효과가 있었다.
+ * think:false 가 악화 요인이지만 그것은 속도를 위해 내린 결정이라 그대로 둔다(ollamaThinkOption 주석).
+ *
+ * ## 왜 두 줄인가 (수정 검증 중 추가 실측, gemma4:e2b 3회씩)
+ * 원문이 **한국어**면 그 언어 한 줄로는 고쳐지지 않았다 — 요약 언어 ja 에서 제목만 일본어, 본문은 한국어(0/5,
+ * 수정 전 프롬프트도 0/3). 바로 앞에 영어로 "Do not write in Korean. Write the entire summary in Japanese." 를
+ * 두니 한국어 원문 ja · zh, 영어 원문 ja · zh 모두 3/3. 순서를 바꿔(그 언어 줄이 앞) 봐도 3/3 이었지만, 그 언어
+ * 줄을 **마지막**에 두는 쪽을 택했다. 영어 줄의 "Korean" 은 위 zh 방아쇠("원문이 한국어여도")와 다르다 — 그것은
+ * system 의 양보절이었고 이것은 문서 뒤의 금지문이다. 금지문은 영어 · 한국어 원문 모두에서 결과를 해치지 않았다.
+ *
+ * ko 는 달지 않는다 — 결함이 없었고, 앱의 기본 경로라 프롬프트를 바꿀 이유가 없다. auto("원문 언어로")도
+ * 특정 언어를 지시할 수 없으므로 달지 않는다. 키는 요청 타입이다(무엇을 그 언어로 쓰라는지가 다르다).
+ * 커스텀 템플릿은 언어 지시가 **아예 없었다** — 사용자 프롬프트가 무엇을 하라는지 모르므로 "출력 전부" 로 쓴다.
+ */
+const OUTPUT_LANGUAGE_NAME_EN: Record<string, string> = { en: 'English', ja: 'Japanese', zh: 'Simplified Chinese' };
+const OUTPUT_NOUN_EN: Record<'full' | 'chapter' | 'keywords' | 'qa' | 'custom', string> = {
+  full: 'summary', chapter: 'summary', keywords: 'keyword table', qa: 'answer', custom: 'response',
+};
+/** 그 언어로 쓴 마지막 줄. en 은 아래 영어 줄 하나로 충분하므로 두지 않는다. */
+const OUTPUT_LANGUAGE_TAIL: Record<string, Record<'full' | 'chapter' | 'keywords' | 'qa' | 'custom', string>> = {
+  ja: {
+    full: '以上の文書の要約を、全て日本語で書いてください。',
+    chapter: '以上のセクションの要約を、全て日本語で書いてください。',
+    keywords: '以上の文書のキーワード表を、全て日本語で書いてください。',
+    qa: '以上の質問への回答を、全て日本語で書いてください。',
+    custom: '出力は全て日本語で書いてください。',
+  },
+  zh: {
+    full: '请用中文撰写以上文档的全部总结。',
+    chapter: '请用中文撰写以上部分的全部总结。',
+    keywords: '请用中文撰写以上文档的全部关键词表格。',
+    qa: '请用中文撰写对以上问题的全部回答。',
+    custom: '请用中文撰写全部输出。',
+  },
+};
+
+/** 프롬프트 끝에 언어 지시를 붙인다(해당 없는 언어는 그대로) — 영어 금지문 줄, 그다음 그 언어 줄. 형식은 실측 그대로다. */
+function withOutputLanguageTail(prompt: string, type: keyof typeof OUTPUT_NOUN_EN, lang: string): string {
+  const name = OUTPUT_LANGUAGE_NAME_EN[lang];
+  if (!name) return prompt;
+  const lines = [`Do not write in Korean. Write the entire ${OUTPUT_NOUN_EN[type]} in ${name}.`];
+  const native = OUTPUT_LANGUAGE_TAIL[lang]?.[type];
+  if (native) lines.push(native);
+  return `${prompt}\n\n---\n${lines.join('\n')}`;
+}
+
 export function buildPrompt(text: string, type: 'full' | 'chapter' | 'keywords' | 'qa' | 'custom', language?: string, customPrompt?: string): string {
   const lang = language || 'ko';
   // 커스텀 요약 템플릿: 사용자 프롬프트를 시스템 지시로, 문서 텍스트를 유저 섹션으로 구성한다.
@@ -2419,19 +2599,22 @@ export function buildPrompt(text: string, type: 'full' | 'chapter' | 'keywords' 
     const template = (customPrompt || '').trim();
     if (!template) throw new Error('Custom summary template prompt is empty');
     const citationRule = CITATION_RULES[lang] || CITATION_RULES['ko'];
-    return `${template}\n\n${citationRule}\n\n---\n\n${text}`;
+    return withOutputLanguageTail(`${template}\n\n${citationRule}\n\n---\n\n${text}`, type, lang);
   }
   // noUncheckedIndexedAccess: dictionary 인덱싱 fallback. LANG_PROMPTS['ko'] 는 const 정의로 보장됨.
   const prompts = LANG_PROMPTS[lang] || LANG_PROMPTS['ko'] || LANG_PROMPTS.ko;
   if (!prompts) throw new Error(`No prompts for language: ${lang}`);
   const raw = prompts[type](text);
   // keywords 타입은 테이블 포맷이라 인용 규칙을 주입하지 않는다.
-  if (type === 'keywords') return raw;
+  if (type === 'keywords') return withOutputLanguageTail(raw, type, lang);
   const citationRule = CITATION_RULES[lang] || CITATION_RULES['ko'];
   // 기존 템플릿은 시스템/유저를 `---\n\n` 구분자로 분리 (splitPrompt 참조).
   // 이 구분자 바로 앞에 인용 규칙을 삽입하여 시스템 섹션 말미에 붙인다.
   const separator = '\n\n---\n\n';
   const idx = raw.indexOf(separator);
-  if (idx === -1) return raw;
-  return raw.slice(0, idx) + '\n\n' + citationRule + separator + raw.slice(idx + separator.length);
+  if (idx === -1) return withOutputLanguageTail(raw, type, lang);
+  return withOutputLanguageTail(
+    raw.slice(0, idx) + '\n\n' + citationRule + separator + raw.slice(idx + separator.length),
+    type, lang,
+  );
 }

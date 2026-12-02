@@ -44,7 +44,7 @@ const P_DEFAULTS = { paraPrIDRef: '0', styleIDRef: '0', pageBreak: '0', columnBr
  * 그러면 `paraPrIDRef="5"` 를 넘겨도 결과 태그에 `paraPrIDRef` 가 **두 번**(override 값 +
  * 기본값) 남는다. 이는 XML well-formedness 위반(중복 속성)이라 표준을 따르는 파서(Chromium
  * DOMParser 등)라면 parsererror → DOC_CORRUPT 가 나야 하는 입력이다. 이전 수정은 순서를
- * 뒤집어 "먼저 나오는 쪽이 이긴다"는 happy-dom 20.10.6 의 관용(중복을 parsererror 없이 받고
+ * 뒤집어 "먼저 나오는 쪽이 이긴다"는 happy-dom(20.10.6 · 21.0.4)의 관용(중복을 parsererror 없이 받고
  * 첫 값만 남김)에 기대는 우회였다 — happy-dom 이 나중 값을 채택하도록 바뀌면 오버라이드가
  * 거꾸로 뒤집혀 "글상자 안 문단은 제목이 되지 않는다" 같은 테스트가 **우연히** 통과하는
  * 거짓 양성이 된다. 애초에 중복 자체를 만들지 않는 쪽(객체 병합)으로 고친다.
@@ -200,6 +200,39 @@ describe('hwpx — 수식(hp:equation)', () => {
   });
 });
 
+// QA36(Low): 글자 겹침(hp:compose)의 글자는 composeText 속성에, 덧말(hp:dutmal)의 본말은 hp:mainText 에 있어
+// hp:t 만 모으는 읽기에서 통째로 빠졌다(.hwp 의 tcps · tdut 와 같은 결함).
+describe('hwpx — 글자 겹침 · 덧말 (QA36)', () => {
+  const compose = (text: string) => `<hp:compose circleType="SHAPE_CIRCLE" charSz="-3" composeType="SPREAD" charPrCnt="10" composeText="${text}"><hp:charPr prIDRef="4294967295"/><hp:charPr prIDRef="4294967295"/></hp:compose>`;
+  const dutmal = (main: string, sub: string) => `<hp:dutmal posType="TOP" szRatio="0" option="4" styleIDRef="0" align="CENTER"><hp:mainText>${main}</hp:mainText><hp:subText>${sub}</hp:subText></hp:dutmal>`;
+
+  it('글자 겹침의 composeText 를 그 자리에 남긴다 — 공백은 지운다', async () => {
+    const doc = await extract(hwpx([sec(p(run(t('제')) + run(compose('○ 1')) + run(t('조'))))]));
+    expect(doc.units[0]).toBe('제○1조');
+  });
+
+  it('덧말은 본말을 그 자리에 남기고 덧말(작은 글자)은 싣지 않는다', async () => {
+    const doc = await extract(hwpx([sec(p(run(t('이 ')) + run(dutmal('漢字', '한자')) + run(t(' 표기'))))]));
+    expect(doc.units[0]).toBe('이 漢字 표기');
+  });
+
+  it('깊이 상한을 넘은 평문 폴백에서도 잃지 않는다 — 셀 안 표(plainText) · 글상자 안 글상자(plainTextWithPics)', async () => {
+    const inner = p(run(t('깊은 ')) + run(dutmal('본말', '작은글자')) + run(compose('3')));
+    let cellContent = inner;
+    for (let i = 0; i < 18; i++) {
+      cellContent = p(run(`<hp:tbl rowCnt="1" colCnt="1"><hp:tr><hp:tc><hp:subList>${cellContent}</hp:subList><hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/></hp:tc></hp:tr></hp:tbl>`));
+    }
+    let boxContent = inner;
+    for (let i = 0; i < 18; i++) boxContent = p(run(`<hp:rect><hp:drawText><hp:subList>${boxContent}</hp:subList></hp:drawText></hp:rect>`));
+    for (const doc of [cellContent, boxContent]) {
+      const all = (await extract(hwpx([sec(doc)]))).units.join('\n');
+      expect(all).toContain('본말');
+      expect(all).toContain('3');
+      expect(all).not.toContain('작은글자');
+    }
+  });
+});
+
 describe('hwpx — 제목·실패 계약', () => {
   const header = `<hh:head ${NS}><hh:paraPr id="5"><hh:heading type="OUTLINE" level="0"/></hh:paraPr></hh:head>`;
 
@@ -294,6 +327,22 @@ describe('hwpx 표 (실물: 가려진 칸은 XML 에 없다)', () => {
   it('선언값보다 셀이 많으면(손상) 셀을 버리지 않는다', async () => {
     const doc = await extract(hwpx([sec(p(run(tbl(1, 1, [tc(0, 0, 'a'), tc(1, 0, 'b')]))))]));
     expect(doc.units[0]).toBe('| a |\n| --- |\n| b |');
+  });
+
+  // QA36(Important): 셀 (0,0)·(780,255) 둘뿐인 표가 781×256 격자가 되어 1.5KB HWPX 가 6,030만 자였다.
+  it('셀이 덮는 칸에 비해 지나치게 넓은 성긴 표는 격자로 부풀리지 않는다 — 두 셀 내용은 남는다', async () => {
+    const sparse = tbl(781, 256, [tc(0, 0, '처음'), tc(780, 255, '끝')]);
+    const doc = await extract(hwpx([sec(p(run(Array.from({ length: 30 }, () => sparse).join(''))))]));
+    const all = doc.units.join('\n');
+    expect(all.length).toBeLessThan(500_000);
+    expect(all.match(/처음/g)).toHaveLength(30);
+    expect(all.match(/끝/g)).toHaveLength(30);
+  });
+
+  it('문서 전체 격자 칸 예산 — 큰 병합 셀 표가 많으면 표마다 상한 안이어도 DOC_TOO_LARGE', async () => {
+    const big = tbl(781, 256, [tc(0, 0, '칸', 781, 256)]); // 표 하나 = 칸 ~20만
+    await expect(extract(hwpx([sec(p(run(Array.from({ length: 6 }, () => big).join(''))))]))).rejects.toMatchObject({ code: 'DOC_TOO_LARGE' });
+    await expect(extract(hwpx([sec(p(run(big + big)))]))).resolves.toBeDefined();
   });
 
   // fix-round1(리뷰 지적): MAX_NEST_DEPTH(16) 를 넘는 중첩은 구조를 포기하더라도 텍스트는

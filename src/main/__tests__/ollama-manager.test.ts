@@ -213,19 +213,39 @@ describe('pullModel (spawn 생명주기)', () => {
   });
 
   // 사유를 버리지 않는다 — extractPullError(ollama-pull-progress) 참조. 출력은 조각나서 온다.
+  // QA36: 이 테스트의 사유는 종전에 "새 버전 필요"(412)였다 — 그 경우는 이제 아래 pullNeedsNewerOllama 로 간다.
   it('exit code 비-0 이고 Ollama 가 사유를 적었으면 그 사유를 함께 싣는다', async () => {
     const mgr = new OllamaManager();
     const p = mgr.pullModel('gemma4:e2b');
     const proc = M.spawned[0]!;
     proc.stderr.emit('data', Buffer.from('\x1b[?25l\x1b[1Gpulling manifest ⠴ \x1b[K'));
-    proc.stderr.emit('data', Buffer.from('\x1b[?25h\nError: pull model manifest: 412:\n\nThe model requires'));
-    proc.stderr.emit('data', Buffer.from(' a newer version.\n'));
+    proc.stderr.emit('data', Buffer.from('\x1b[?25h\nError: pull model manifest:\n\nfile does'));
+    proc.stderr.emit('data', Buffer.from(' not exist\n'));
     proc.emit('close', 1);
     expect(await p).toEqual({
       success: false,
-      error: '모델 다운로드 실패: pull model manifest: 412: The model requires a newer version. (exit code: 1)',
+      error: '모델 다운로드 실패: pull model manifest: file does not exist (exit code: 1)',
       errorKey: 'pullFailed',
-      errorParams: { detail: 'pull model manifest: 412: The model requires a newer version. (exit code: 1)' },
+      errorParams: { detail: 'pull model manifest: file does not exist (exit code: 1)' },
+    });
+  });
+
+  // QA36: 오래된 Ollama 는 새 모델을 412 로 거절한다. 일반 실패(pullFailed)로 보내면 renderer 는 "디스크 공간과
+  // 네트워크를 확인하세요" 를 달고, 다시 시도해도 Ollama 가 그대로라 같은 실패만 되풀이된다.
+  it('오래된 Ollama 라서 거절되면 pullNeedsNewerOllama 로 따로 알린다', async () => {
+    const mgr = new OllamaManager();
+    const p = mgr.pullModel('gemma4:e2b');
+    const proc = M.spawned[0]!;
+    proc.stderr.emit('data', Buffer.from('\x1b[?25l\x1b[1Gpulling manifest ⠴ \x1b[K'));
+    proc.stderr.emit('data', Buffer.from('\x1b[?25h\nError: pull model manifest: 412:\n\nThe model you are attempting to pull requires'));
+    proc.stderr.emit('data', Buffer.from(' a newer version of Ollama.\n\nPlease download the latest version at:\n\n\thttps://ollama.com/download\n\n'));
+    proc.emit('close', 1);
+    const detail = 'pull model manifest: 412: The model you are attempting to pull requires a newer version of Ollama. Please download the latest version at: https://ollama.com/download (exit code: 1)';
+    expect(await p).toEqual({
+      success: false,
+      error: `설치된 Ollama 가 오래되어 이 모델을 받을 수 없습니다. Ollama 를 최신 버전으로 업데이트한 뒤 다시 시도해주세요. (${detail})`,
+      errorKey: 'pullNeedsNewerOllama',
+      errorParams: { detail },
     });
   });
 

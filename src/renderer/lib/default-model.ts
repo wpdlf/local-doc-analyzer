@@ -1,5 +1,6 @@
 import { useAppStore } from './store';
-import { legacyModelToKeep } from '../types';
+import { legacyModelToKeep, installedDefaultInsteadOf } from '../types';
+import { t } from './i18n';
 
 /**
  * 기존 설치면 쓰던 모델을 설정에 고정한다. 고정했으면 그 이름을, 아니면 null 을 돌려준다.
@@ -20,4 +21,26 @@ export function keepLegacyDefaultModel(installed: readonly string[]): string | n
   if (!keep) return null;
   updateSettings({ ...settings, model: keep });
   return keep;
+}
+
+/**
+ * 설정의 모델이 아예 깔려 있지 않으면 설치된 기본 모델로 바꿔 저장하고, 바꾸기 전 이름을 돌려준다. 아니면 null.
+ *
+ * QA36: 저장해 둔 모델('gemma3' 등)을 지운 기기는 첫 요약이 "모델 미설치" 로 실패했다 — `keepLegacyDefaultModel`
+ * 은 설정이 새 기본값일 때만 본다. 판정은 `installedDefaultInsteadOf`(types): 설정의 모델이 깔려 있으면 손대지
+ * 않고, 기본 모델이 하나도 없으면 아무 모델로나 바꾸지 않는다. 같은 두 자리(기동 · 설치 마법사 완료)가 부른다.
+ */
+export function switchToInstalledDefaultModel(installed: readonly string[]): string | null {
+  const { settings, settingsLoadFailed, updateSettings } = useAppStore.getState();
+  // keepLegacyDefaultModel 과 같은 가드 — 읽지 못한 설정의 스토어 값은 사용자의 설정이 아니다(저장도 봉인돼 있다).
+  if (settingsLoadFailed || settings.provider !== 'ollama') return null;
+  const instead = installedDefaultInsteadOf(settings.model, installed);
+  if (!instead) return null;
+  updateSettings({ ...settings, model: instead });
+  return settings.model;
+}
+
+/** 바꿨다는 알림 문구 — 기동은 바로, 설치 마법사는 본 화면으로 넘어갈 때 띄운다. */
+export function modelSwitchedMessage(from: string): string {
+  return t('setup.modelSwitched', { from, to: useAppStore.getState().settings.model });
 }

@@ -7,7 +7,7 @@
 // 본 테스트는 훅 레벨에서 "소비 후에도 빌드가 완주한다"는 계약을 가드한다.
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { renderHook, waitFor, cleanup } from '@testing-library/react';
+import { renderHook, waitFor, cleanup, act } from '@testing-library/react';
 
 vi.stubGlobal('window', Object.assign(window, {
   electronAPI: {
@@ -90,5 +90,33 @@ describe('useRagBuilder × 복원 마커 (R44 H-1)', () => {
     // 실시간 대기는 불필요했고, CI 부하 시 "빌드 미시작"을 "skip"으로 오판하는 위양성 위험이 있었다.
     expect(window.electronAPI.ai.checkEmbedModel).not.toHaveBeenCalled();
     expect(useAppStore.getState().restoredSession).not.toBeNull();
+  });
+});
+
+// QA36(R-1, High): 요약은 run 마다 enriched 배열을 새로 만든다. store 가 참조로 비교하던 시절에는 다시
+// 요약하거나 유형만 바꿔도 버전이 올라 이 빌더가 **문서 전체를 다시 임베딩**했다(클라우드 임베딩이면
+// 실과금). store 의 내용 비교(store.test)와 이 빌더의 키(`e{len}v{version}`) 사이 배선을 여기서 잡는다.
+describe('useRagBuilder × enriched 재설정 (QA36 R-1)', () => {
+  it('내용이 같은 enriched 를 다시 넣으면 재빌드하지 않고, 내용이 바뀌면 재빌드한다', async () => {
+    const checkEmbed = window.electronAPI.ai.checkEmbedModel as unknown as ReturnType<typeof vi.fn>;
+    useAppStore.setState({ document: makeDoc('doc-enr'), sessionRestorePending: false, restoredSession: null });
+    renderHook(() => useRagBuilder());
+    await waitFor(() => expect(useAppStore.getState().ragState.chunkCount).toBeGreaterThan(0));
+    // 빌드 시작은 설정 커밋 대기(await) 뒤라 비동기다 — 호출 수는 상대값으로, 도달을 기다려 센다.
+    const base = checkEmbed.mock.calls.length;
+    const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+
+    act(() => { useAppStore.getState().setEnrichedPageTexts(['본문 텍스트입니다.\n[이미지 분석: 차트]']); });
+    await waitFor(() => expect(checkEmbed.mock.calls.length).toBe(base + 1));
+    await settle();
+
+    // 다시 요약 — 같은 내용의 새 배열.
+    act(() => { useAppStore.getState().setEnrichedPageTexts(['본문 텍스트입니다.\n[이미지 분석: 차트]']); });
+    await settle();
+    expect(checkEmbed.mock.calls.length, '내용이 같은 enriched 로 RAG 를 다시 임베딩했다').toBe(base + 1);
+
+    // 그림 설명이 실제로 바뀌면(모델 변경 등) 새 설명으로 다시 빌드해야 한다.
+    act(() => { useAppStore.getState().setEnrichedPageTexts(['본문 텍스트입니다.\n[이미지 분석: 다른 설명]']); });
+    await waitFor(() => expect(checkEmbed.mock.calls.length).toBe(base + 2));
   });
 });

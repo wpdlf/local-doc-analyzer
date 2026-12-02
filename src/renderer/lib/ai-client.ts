@@ -7,6 +7,7 @@ export class AiClient {
   private _lastRequestId: string | null = null;
   private _lastTruncated = false;
   private _lastInputTruncated = false;
+  private _lastBlocked = false;
 
   get lastRequestId(): string | null {
     return this._lastRequestId;
@@ -41,6 +42,20 @@ export class AiClient {
    */
   get lastInputTruncated(): boolean {
     return this._lastInputTruncated;
+  }
+
+  /**
+   * 직전 run 에서 응답이 본문 토큰 **뒤** 안전 필터·인용 거부(Gemini RECITATION·SAFETY, OpenAI
+   * content_filter, Claude refusal)로 멈췄는지 (QA36 R-4).
+   *
+   * main 은 이미 받은 본문을 버리지 않으려고 이 경우를 거부가 아니라 `ai:done` 메타(`blocked`)로
+   * 알린다 — 출력 절단(`lastTruncated`)과 같은 처리이고, 받는 자리가 없으면 중간에 멈춘 응답이
+   * 완성본으로 저장된다. 원인과 회복 수단이 달라(다시 요약해도 같은 자리에서 멈출 수 있다) 따로 둔다.
+   *
+   * 위 둘과 같은 **run 단위 sticky**.
+   */
+  get lastBlocked(): boolean {
+    return this._lastBlocked;
   }
 
   constructor(settings: AppSettings) {
@@ -96,6 +111,7 @@ export class AiClient {
         if (id !== requestId) return;
         if (meta?.truncated) this._lastTruncated = true;
         if (meta?.inputTruncated) this._lastInputTruncated = true;
+        if (meta?.blocked) this._lastBlocked = true;
         done = true;
         resolver?.();
       });

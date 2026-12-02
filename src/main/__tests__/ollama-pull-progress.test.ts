@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { stripAnsi, extractLastLine, toProgressEvent, extractPullError } from '../ollama-pull-progress';
+import { stripAnsi, extractLastLine, toProgressEvent, extractPullError, needsNewerOllama } from '../ollama-pull-progress';
 
 /**
  * R37 P6 (v0.18.23) — `ollama pull` 출력 파싱 회귀 가드 (QA M5).
@@ -121,6 +121,29 @@ describe('extractPullError', () => {
     expect(out).toBe('disk full');
     // CSI 가 아닌 제어 문자(벨 · 짝 없는 ESC)와 거듭된 공백도 한 칸으로
     expect(extractPullError('Error: disk\x07full   now\x1b\n')).toBe('disk full now');
+  });
+});
+
+/**
+ * QA36: 사유를 실어도 그것이 "Ollama 가 오래됐다" 는 뜻임을 앱이 몰랐다 — 마법사는 "디스크 공간과 네트워크를
+ * 확인하세요" 를 힌트로 달고, "다시 시도" 는 Ollama 를 그대로 둔 채 같은 받기만 되풀이했다. 이 경우를 따로 가린다.
+ */
+describe('needsNewerOllama — 오래된 Ollama 라서 받지 못한 경우', () => {
+  it('레지스트리의 412 거절(새 버전 필요)을 알아본다', () => {
+    // Ollama 레지스트리가 412 와 함께 돌려주는 문구를 extractPullError 가 한 줄로 이은 모양
+    const real = extractPullError('pulling manifest\nError: pull model manifest: 412:\n\nThe model you are attempting to pull requires a newer version of Ollama.\n\nPlease download the latest version at:\n\n\thttps://ollama.com/download\n\n') ?? '';
+    expect(needsNewerOllama(real)).toBe(true);
+    expect(needsNewerOllama('pull model manifest: 412: The model requires a newer version.')).toBe(true);
+    // 문구가 바뀌어도 상태 코드만으로
+    expect(needsNewerOllama('pull model manifest: 412: precondition failed')).toBe(true);
+  });
+
+  it('다른 사유는 아니다', () => {
+    expect(needsNewerOllama('pull model manifest: file does not exist')).toBe(false);
+    expect(needsNewerOllama('write: no space left on device')).toBe(false);
+    expect(needsNewerOllama('max retries exceeded: unexpected EOF')).toBe(false);
+    // 412 라는 숫자가 다른 자리에 있어도 아니다
+    expect(needsNewerOllama('pulling 412 MB failed: connection reset')).toBe(false);
   });
 });
 

@@ -110,6 +110,9 @@ export const _translations = {
   'summary.partialRecoverAction': { ko: '생성된 부분까지 저장', en: 'Save what was generated' },
   'summary.partialMarker': { ko: '[... 이하 생략 — 요약이 중단되어 여기까지만 저장되었습니다]', en: '[... truncated — the summary was interrupted, so only this much was saved]' },
   'summary.outputLimitMarker': { ko: '[... 이하 생략 — AI 출력 한도에 도달해 요약이 여기서 잘렸습니다]', en: '[... truncated — the summary hit the AI output limit and was cut off here]' },
+  // QA36(R-4): 본문 토큰 뒤 프로바이더의 안전 필터·인용 거부로 멈춘 응답(main 의 ai:done `blocked`).
+  // 위 출력 한도와 원인이 달라(다시 생성해도 같은 자리에서 멈출 수 있다) 문구를 따로 둔다. 같은 자리·형식.
+  'summary.blockedMarker': { ko: '[... 이하 생략 — AI 프로바이더의 안전 필터로 응답이 중간에 멈췄습니다]', en: '[... truncated — the response was stopped partway by the AI provider’s safety filter]' },
   // QA32(B·C): **입력** 절단 표식. 위 둘은 출력이 잘린 경우인데, 문서 앞부분만 보고 만든
   // 산출물에는 표식이 없어 저장본이 "이 문서의 요약" 으로 보였다. 같은 자리·형식(본문 말미
   // 대괄호 한 줄)을 쓰는 이유도 같다 — 세션에서 다시 연 요약에는 UI 상태가 남지 않는다.
@@ -125,6 +128,9 @@ export const _translations = {
   'summary.partialSaved': { ko: '중단된 요약을 생성된 부분까지 저장했습니다.', en: 'Saved the interrupted summary up to the portion that was generated.' },
   // Vision 실패 시 전체 요약을 막지 않고 텍스트 전용으로 강등할 때의 비차단 안내.
   'ai.imageAnalysisSkipped': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 (Vision 모델 없음/실패 — 모델을 gemma4:e2b 로 바꾸거나 llava 를 설치하면 이미지 포함).', en: 'Skipped image analysis and summarized text only (no/failed Vision model — switch the model to gemma4:e2b or install llava to include images).' },
+  // QA36(R-3): 위 문구는 Ollama 처방이다. 클라우드 Vision 은 모델이 이미 이미지를 읽으므로 실패는 빈 응답
+  // (Gemini 생각 토큰 등)·차단·일시 오류 쪽이다 — 설치를 권하지 않고 할 수 있는 조치를 알린다.
+  'ai.imageAnalysisSkippedCloud': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 ({provider} Vision 응답이 비었거나 실패했습니다 — 다른 모델을 쓰거나 설정에서 이미지 분석을 끄세요).', en: 'Skipped image analysis and summarized text only (the {provider} Vision response was empty or failed — try a different model, or turn off image analysis in Settings).' },
   'ai.summaryTimeout': { ko: '요약 시간이 초과되었습니다. 생성된 부분까지 표시됩니다. 청크 크기를 줄이거나 경량 모델을 사용해보세요.', en: 'Summary timed out. The portion generated so far is shown. Try reducing chunk size or using a lighter model.' },
   'ai.ollamaNotRunning': { ko: 'Ollama가 실행 중이 아닙니다. 설정을 확인해주세요.', en: 'Ollama is not running. Please check your settings.' },
   'ai.apiKeyMissing': { ko: '{provider} API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.', en: '{provider} API key is not set. Please enter it in Settings.' },
@@ -241,6 +247,12 @@ export const _translations = {
   'uploader.ocrFail': { ko: 'OCR로도 텍스트를 추출할 수 없습니다. PDF 품질을 확인해주세요.', en: 'Text could not be extracted even with OCR. Please check the PDF quality.' },
   // QA30(A-F4): 401 은 "OCR 실패" 가 아니라 키 문제다 — per-page catch 가 삼키던 것을 표면화.
   'uploader.ocrAuthFail': { ko: 'API 키가 유효하지 않아 OCR을 진행할 수 없습니다. 설정에서 API 키를 확인해주세요.', en: 'OCR could not run because the API key is not valid. Please check your API key in Settings.' },
+  // QA36: 선택한 모델이 이미지를 못 읽고(gemma3 등) 설치된 Vision 모델도 없을 때 — main 이 code VISION_MODEL_MISSING
+  // 만 싣는다. 종전에는 페이지 실패로 삼켜져 "PDF 품질을 확인해주세요" 가 떴다(원인은 모델이다).
+  'uploader.ocrVisionModelMissing': {
+    ko: '스캔 PDF 를 읽으려면 이미지를 읽을 수 있는 Vision 모델이 필요합니다. 설정에서 모델을 gemma4:e2b 로 바꾸거나 llava 를 설치(ollama pull llava)한 뒤 다시 열어주세요.',
+    en: 'Reading a scanned PDF requires a Vision model that can read images. Switch the model to gemma4:e2b in Settings, or install llava (ollama pull llava), then reopen the document.',
+  },
   'uploader.cancelParse': { ko: '문서 처리 취소', en: 'Cancel document processing' },
   'uploader.cancelBtn': { ko: '■ 취소', en: '■ Cancel' },
   'uploader.ocrProgress': { ko: '스캔 PDF 텍스트 인식 중...', en: 'Recognizing scanned PDF text...' },
@@ -344,6 +356,11 @@ export const _translations = {
   'qa.answerCancelled': { ko: '(답변이 취소되었습니다)', en: '(Answer cancelled)' },
   // 비-abort 빈 응답(로컬 모델이 토큰 없이 done 등) 시 user 단독 orphan 방지용 placeholder.
   'qa.answerEmpty': { ko: '(답변을 생성하지 못했습니다)', en: '(No answer generated)' },
+  // QA36(R-5): Q&A 답변 · 컬렉션 교차 요약/비교 결과가 잘리거나 멈췄을 때 본문 말미에 다는 표식 — 요약의
+  // summary.outputLimitMarker / contextOverflowMarker / blockedMarker 와 같은 규칙(대괄호 한 줄), 대상만 "응답".
+  'qa.outputLimitMarker': { ko: '[... 이하 생략 — AI 출력 한도에 도달해 응답이 여기서 잘렸습니다]', en: '[... truncated — the response hit the AI output limit and was cut off here]' },
+  'qa.contextOverflowMarker': { ko: '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 응답입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]', en: '[Note — the input exceeded what the model can hold at once, so part of it was dropped while this response was written. Earlier content or citations may be missing]' },
+  'qa.blockedMarker': { ko: '[... 이하 생략 — AI 프로바이더의 안전 필터로 응답이 중간에 멈췄습니다]', en: '[... truncated — the response was stopped partway by the AI provider’s safety filter]' },
   'qa.sendAria': { ko: '질문 전송', en: 'Send question' },
   'qa.copyAnswer': { ko: '답변 복사', en: 'Copy answer' },
   'qa.copied': { ko: '복사됨', en: 'Copied' },
@@ -520,6 +537,8 @@ export const _translations = {
   'setup.autoInstall': { ko: '아래 항목이 자동으로 설치됩니다:', en: 'The following will be installed automatically:' },
   'setup.start': { ko: '설정 시작', en: 'Start setup' },
   'setup.done': { ko: '모든 설정이 완료되었습니다!', en: 'Setup complete!' },
+  // QA36: 설정의 모델이 깔려 있지 않아 마법사가 설치된 기본 모델로 바꿨을 때(installedDefaultInsteadOf)
+  'setup.modelSwitched': { ko: "설정의 모델 '{from}' 이(가) 설치돼 있지 않아 '{to}' 로 바꿨습니다. 다른 모델은 설정에서 고를 수 있습니다.", en: "The model in your settings ('{from}') is not installed, so it was switched to '{to}'. You can pick another model in Settings." },
   'setup.otherProvider': { ko: '다른 AI Provider 사용', en: 'Use other AI Provider' },
   'setup.statusPending': { ko: '대기 중', en: 'pending' },
   'setup.statusRunning': { ko: '진행 중', en: 'in progress' },
@@ -550,6 +569,9 @@ export const _translations = {
   'setup.hint.notRunning': { ko: 'Ollama 서비스가 시작되지 않았습니다. PC 재시작 후 다시 시도하세요.', en: 'Ollama service failed to start. Restart PC and try again.' },
   'setup.hint.modelNotFound': { ko: '모델을 찾을 수 없습니다. 네트워크 연결 후 다시 시도하세요.', en: 'Model not found. Check network and try again.' },
   'setup.hint.pullFail': { ko: '모델 다운로드 실패. 디스크 공간(기본 구성 최소 5GB, 한국어 특화 모델 포함 시 약 10GB)과 네트워크를 확인하세요.', en: 'Model download failed. Check disk space (min 5GB for the default setup, ~10GB with the Korean-specialized model) and network.' },
+  // QA36: 받기가 오래된 Ollama 때문에 거절됐을 때(pullNeedsNewerOllama) — 다시 시도만으로는 풀리지 않는다.
+  'setup.hint.ollamaOutdated': { ko: 'ollama.com/download 에서 최신 Ollama 를 받아 설치한 뒤(받아 둔 모델은 그대로 남습니다) 다시 시도하세요.', en: 'Install the latest Ollama from ollama.com/download (models you already have are kept), then try again.' },
+  'setup.updateOllama': { ko: '최신 Ollama 받기', en: 'Get the latest Ollama' },
   'setup.downloadReady': { ko: '다운로드 준비 중...', en: 'Preparing download...' },
   // ─── main 프로세스 구조화 진행 이벤트 (R44: R43 후속 F3/F8) — translateMainProgress 가 매핑 ───
   'mainprog.downloadingInstaller': { ko: 'Ollama 인스톨러 다운로드 중...', en: 'Downloading the Ollama installer...' },
@@ -578,6 +600,8 @@ export const _translations = {
   'mainerr.pullInProgress': { ko: '다른 모델 다운로드가 이미 진행 중입니다. 완료 후 다시 시도해주세요.', en: 'Another model download is already in progress. Please try again after it finishes.' },
   'mainerr.pullTimeout': { ko: '모델 다운로드 타임아웃 (45분). 네트워크를 확인 후 다시 시도해주세요.', en: 'Model download timed out (45 min). Check your network and try again.' },
   'mainerr.pullFailed': { ko: '모델 다운로드 실패: {detail}', en: 'Model download failed: {detail}' },
+  // QA36: 오래된 Ollama 의 412 거절 — 처방이 디스크 · 네트워크가 아니라 Ollama 업데이트다(main 의 needsNewerOllama).
+  'mainerr.pullNeedsNewerOllama': { ko: '설치된 Ollama 가 오래되어 이 모델을 받을 수 없습니다. Ollama 를 최신 버전으로 업데이트한 뒤 다시 시도해주세요.', en: 'Your Ollama is too old to download this model. Update Ollama to the latest version, then try again.' },
   'mainerr.pullCancelled': { ko: '모델 다운로드가 취소되었습니다.', en: 'Model download was cancelled.' },
   // R45(R44 후속): install 계열 에러도 errorKey 이행 — 영어 UI 에 한국어 설치 에러가 남던 잔존 경로
   'mainerr.unsupportedOs': { ko: '지원하지 않는 운영체제입니다.', en: 'Unsupported operating system.' },

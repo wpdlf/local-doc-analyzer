@@ -119,6 +119,20 @@ export function imageSignature(img: Pick<PageImage, 'base64' | 'width' | 'height
   return `${img.mimeType}|${img.width}x${img.height}|${b.length}|${head}|${tail}`;
 }
 
+/**
+ * 단위(쪽 · 슬라이드) 텍스트의 유니코드 정규화 — **모든 포맷의 단일 출처**(QA36 Medium).
+ *
+ * macOS 에서 만든 문서(PDF 텍스트 층 · DOCX · PPTX · HWPX)는 한글이 NFD(자모 분리: '제' = ᄌ+ᅦ)로 들어오는 일이
+ * 흔하다. 그대로 실으면 장 패턴(/^제?\d+[장절]/)이 '제' · '장' 을 못 알아봐 장 분할이 사라지고, 사용자가 입력한
+ * NFC 검색어 · Q&A 키워드가 본문과 맞지 않으며, LLM 에는 자모 조각으로 간다. 추출 직후, 장 판정 **전에** 단위마다
+ * NFC 로 맞춘다 — 호출자는 parsePdf(쪽 텍스트 · OCR 결과)와 toPdfDocument(추출기 단위 · 제목 · 섹션 이름) 둘뿐이고,
+ * 모든 포맷은 그 둘 중 하나를 지난다. 단위 안에서만 바꾸므로 단위 수 · 경계 · 그림 위치(pageIndex)는 그대로다
+ * (문자 오프셋을 싣는 필드는 없다). 이미 NFC 인 텍스트는 그대로 돌아온다.
+ */
+export function normalizeUnitText(text: string): string {
+  return text.normalize('NFC');
+}
+
 /** pdfjs TextItem 중 본 조립기가 쓰는 필드만 (테스트가 최소 픽스처로 구동할 수 있도록). */
 export interface TextItemLike {
   str?: string;
@@ -418,8 +432,13 @@ export async function parsePdf(
   const allImages: PageImage[] = [];
   // QA22(B-MED): 이미 담은 이미지의 시그니처 — 문서 내 반복 이미지(로고·머리말 장식) 제외용.
   const seenImageSignatures = new Set<string>();
-  // 문서 전체에서 검사한 이미지 수(채택 여부 무관) — 위 shouldExtractMoreImages 의 두 번째 예산.
-  const imageStats = { examined: 0 };
+  // 문서 전체 그림 예산(검사 수 · 본 objId · 채택 수 · 소진 표식) — ImageBudget 참조.
+  const imageBudget: ImageBudget = {
+    examined: 0,
+    seenObjIds: new Set<string>(),
+    accepted: () => allImages.length,
+    exceeded: false,
+  };
   // QA28(B2-Low → QA22 배선 누락): QA22 가 `pdf.imageBudgetNotice` 문구를 추가하고 "안내도 뜨지
   // 않았다" 고 적었지만 방출자가 없어 한 번도 표시되지 않았다. 예산 초과(신규 이미지가 남은 슬롯보다
   // 많음)를 관측해 handlePdfData 가 파싱 완료 후 고지한다.
@@ -437,6 +456,8 @@ export async function parsePdf(
         // ABORTED 는 상위 취소 흐름이 처리하므로 재throw.
         promises.push(
           pdf.getPage(i + 1).then(async (page) => {
+            // 텍스트는 그림 추출과 동시에 시작한다 — 그림 쪽이 "쪽을 덮는 그림" 을 만나면 이 결과를 기다린다(QA36).
+            const textPromise = page.getTextContent().then((tc) => normalizeUnitText(assemblePageText(tc.items)));
             // 이미지 추출 — 캡 검사를 Promise 진입 시점에 수행 (R28: 배치 동시성으로 캡이 우회되지 않도록)
             // 같은 배치의 다른 페이지 promise가 이미 캡을 채웠을 수 있으므로 await 진입 직전에 재확인.
             const imagePromise = (async (): Promise<PageImage[]> => {
@@ -445,16 +466,22 @@ export async function parsePdf(
               // QA23(C-MED): 채택 수뿐 아니라 **검사 수**도 예산이다. 채택되지 않는 이미지(고해상
               // 스캔 거절·중복 로고)만 반복되면 채택 수가 영원히 차지 않아 500페이지 전부에
               // getOperatorList + 전체 디코딩이 돌았다.
-              if (!shouldExtractMoreImages(allImages.length, imageStats.examined)) return [];
+              // QA36: 예산이 이미 바닥이라 이 쪽을 **보지 않고** 넘기는 것도 표식을 세운다. 종전에는
+              // 조용히 [] 였다 — 슬롯이 앞 배치에서 정확히 찼거나 검사 수가 다 쓰였으면, 뒤쪽 도표가 빠졌는데
+              // 안내가 없었다. 이 쪽에 그림이 있는지는 연산자 목록(가장 비싼 호출)을 받아야 알 수 있으므로
+              // 보수적으로 "보지 못한 쪽이 남았다" 를 표식의 근거로 삼는다(문구도 "포함되지 않을 수 있습니다").
+              if (!shouldExtractMoreImages(allImages.length, imageBudget.examined)) {
+                imageBudget.exceeded = true;
+                return [];
+              }
               try {
-                return await extractPageImages(page, i, imageStats);
+                return await extractPageImages(page, i, imageBudget, textPromise);
               } catch {
                 return [];
               }
             })();
 
-            const textContent = await page.getTextContent();
-            pages[i] = assemblePageText(textContent.items);
+            pages[i] = await textPromise;
 
             const pageImages = await imagePromise;
             // 푸시 직전 잔여 슬롯 확인 — 다른 페이지 promise가 그동안 푸시했을 수 있으므로
@@ -570,7 +597,7 @@ export async function parsePdf(
       chapters,
       images: allImages.slice(0, MAX_TOTAL_IMAGES),
       createdAt: new Date(),
-      ...(imageBudgetExceeded ? { imageBudgetExceeded: true } : {}),
+      ...(imageBudgetExceeded || imageBudget.exceeded ? { imageBudgetExceeded: true } : {}),
     };
   } finally {
     // 파싱 종료 시 PDF 문서 내부 리소스 해제 — 정상/취소/에러 모두 동일
@@ -659,7 +686,9 @@ async function ocrFallback(
   // 결과가 같고, '' 로 삼키면 최종 안내가 "OCR로도 텍스트를 추출할 수 없습니다. PDF 품질을
   // 확인해주세요" 가 된다 — 실제 해결책은 `ollama pull <model>` 인데 사용자를 PDF 쪽으로
   // 보낸다(스모크에서 실제로 이 안내를 받고 원인을 찾지 못했다).
-  const OCR_FATAL_CODES = new Set(['ABORTED', 'API_KEY_INVALID', 'OLLAMA_MODEL_NOT_FOUND', 'OLLAMA_OOM']);
+  // QA36: VISION_MODEL_MISSING(선택 모델이 이미지를 못 읽고 설치된 Vision 모델도 없음)도 같은 부류다 — 9쪽을 태운
+  // 뒤 "PDF 품질을 확인해주세요" 가 떴다. main 은 code 만 싣는다(errorKey 없음) → 아래에서 렌더러 문구로 번역한다.
+  const OCR_FATAL_CODES = new Set(['ABORTED', 'API_KEY_INVALID', 'OLLAMA_MODEL_NOT_FOUND', 'OLLAMA_OOM', 'VISION_MODEL_MISSING']);
 
   // QA29(C-1): **무진전 회로차단기.** per-page catch 와 배치 catch 가 ABORTED 외 모든 실패를
   // '' 로 삼켜서, 루프는 실패를 한 번도 세지 않고 언제나 pageCount 까지 완주했다. Ollama 가
@@ -710,6 +739,10 @@ async function ocrFallback(
             if (!result.success && result.code === 'API_KEY_INVALID') {
               throw Object.assign(new Error(t('uploader.ocrAuthFail')), { code: 'API_KEY_INVALID' });
             }
+            // QA36: main 의 원문(한국어 고정)이 아니라 UI 언어의 안내로 — main 은 이 코드에 errorKey 를 싣지 않는다.
+            if (!result.success && result.code === 'VISION_MODEL_MISSING') {
+              throw Object.assign(new Error(t('uploader.ocrVisionModelMissing')), { code: 'VISION_MODEL_MISSING' });
+            }
             // 환경 문제(모델 미설치·메모리 부족)는 main 이 붙인 errorKey 를 그대로 번역해
             // 올린다 — 어떤 모델을 받아야 하는지가 메시지에 들어 있어야 사용자가 움직일 수 있다.
             if (!result.success && OCR_FATAL_CODES.has(result.code ?? '')) {
@@ -718,7 +751,8 @@ async function ocrFallback(
                 { code: result.code },
               );
             }
-            return (result.success && result.text) ? result.text : '';
+            // QA36: OCR 결과도 쪽 텍스트와 같은 정규화(normalizeUnitText) — 모델이 자모 분리로 낼 수도 있다.
+            return (result.success && result.text) ? normalizeUnitText(result.text) : '';
           } finally {
             if (signal) signal.removeEventListener('abort', onAbort);
           }
@@ -957,11 +991,162 @@ export function readPdfjsImage(obj: unknown): PdfjsImage | null {
   return null;
 }
 
+/**
+ * 문서 전체 그림 예산 — parsePdf 가 만들어 모든 쪽이 공유한다(배치 안의 쪽들은 동시에 돈다).
+ *
+ * QA36: 규칙을 비-PDF 경로의 collectImages(extract/common.ts)와 맞춘다.
+ *  - 같은 그림의 반복 참조(같은 objId)는 다시 가져오지도, 검사 수에 넣지도 않는다. 종전에는 참조마다 셌다 —
+ *    모든 쪽에 같은 장식 그림 3개가 있는 200쪽 덱은 장식 참조만으로 검사 예산(400)이 바닥나 뒤쪽 고유 도표가
+ *    한 장도 뽑히지 않았다(합성 덱 실측 0/11, 안내 없음).
+ *  - 예산은 쪽 시작이 아니라 **그림 참조마다** 확인한다. 쪽 시작에서만 보면 같은 배치의 10쪽이 같은 검사 수에서
+ *    출발해 예산을 쪽당 그림 수만큼 넘겼다.
+ *  - 예산 때문에 보지 못한 새 그림이 있으면 `exceeded` 를 세운다 → doc.imageBudgetExceeded → 안내.
+ * objId 는 쪽 그림이면 `img_p{쪽}_{n}`(쪽마다 다르다), 공유 그림이면 `g_…`(문서 전체에서 같다)라 문서 전체
+ * 집합 하나로 둘 다 거른다. 같은 그림이 앞쪽에서 서로 다른 쪽 id 로 온 경우는 바이트 시그니처가 거른다(QA22).
+ */
+interface ImageBudget {
+  /** 문서 전체에서 **가져온** 서로 다른 그림 수(채택 여부 무관, QA23) */
+  examined: number;
+  /** 이미 가져온(가져오기를 시작한) objId */
+  seenObjIds: Set<string>;
+  /** 문서 전체에서 채택된 수 — 다른 쪽이 그동안 채웠을 수 있어 매번 다시 읽는다 */
+  accepted: () => number;
+  /** 예산 때문에 보지 못한 새 그림이 있었다 */
+  exceeded: boolean;
+}
+
+/**
+ * "쪽을 덮는 그림" 판정 기준 — 그림이 쪽 상자 면적의 이 비율 이상을 덮는다.
+ *
+ * QA36(High): 텍스트 층이 있는 "검색 가능한 스캔" PDF 는 쪽마다 쪽 전체 사진 한 장 + 그 위에 깔린 (보이지 않는)
+ * 글자 층이다. 글자 층 덕분에 OCR 은 돌지 않는데, 쪽 사진은 크기 규칙(50px · 4M 픽셀)만 통과하면 Vision 대상이 돼
+ * 본문과 같은 내용의 "사진 설명" 을 최대 50회 클라우드 Vision 으로 보냈다 — 순수 비용이다.
+ *
+ * 0.8 의 근거: 여백 안에 놓인 그림은 이 값에 닿지 못한다 — A4 에 사방 2.5cm 여백이면 본문 영역 자체가 쪽의
+ * 약 64% 다. 쪽 전체 크기 그림(스캔 · 그림으로 내보낸 슬라이드 · 전면 배경)은 거의 1 이다. 판정은 연산자 목록의
+ * 변환 행렬로 그림이 실제로 그려지는 자리(단위 정사각형의 상)를 구해 쪽 상자(page.view)와 겹친 면적으로 한다 —
+ * 그림의 픽셀 수는 해상도일 뿐 쪽에서 차지하는 크기를 말해 주지 않는다.
+ */
+export const PAGE_COVER_RATIO = 0.8;
+
+/**
+ * "이미 텍스트가 추출된 쪽" 의 기준 — 공백을 뺀 글자 수.
+ *
+ * 0(글자 한 자라도)이면 안 된다: 스캔 문서에 쪽 번호 · 문서 번호 도장(Bates) · "대외비" 머리말만 글자로 찍힌 경우가
+ * 흔하고, 그 쪽의 실제 내용은 사진에만 있다. 문서 전체 글자가 OCR 임계(50자)를 넘으므로 OCR 도 돌지 않는다 —
+ * 여기서 사진까지 빼면 그 쪽 내용이 통째로 사라진다. 그런 도장 · 머리말은 몇십 자다. 스캐너가 붙인 글자 층은 한
+ * 쪽에 수백~수천 자다. 그 사이에 둔다 — 애매하면 남긴다(남기면 비용, 빼면 내용 손실이다).
+ */
+export const PAGE_COVER_MIN_TEXT_CHARS = 200;
+
+type Matrix = [number, number, number, number, number, number];
+
+/** pdfjs Util.transform 과 같다 — m 을 먼저 적용한 뒤 ctm. */
+function composeMatrix(ctm: Matrix, m: Matrix): Matrix {
+  return [
+    ctm[0] * m[0] + ctm[2] * m[1],
+    ctm[1] * m[0] + ctm[3] * m[1],
+    ctm[0] * m[2] + ctm[2] * m[3],
+    ctm[1] * m[2] + ctm[3] * m[3],
+    ctm[0] * m[4] + ctm[2] * m[5] + ctm[4],
+    ctm[1] * m[4] + ctm[3] * m[5] + ctm[5],
+  ];
+}
+
+function asMatrix(v: unknown): Matrix | null {
+  if (!v || typeof (v as ArrayLike<number>).length !== 'number' || (v as ArrayLike<number>).length !== 6) return null;
+  const m = Array.from(v as ArrayLike<number>);
+  return m.every((x) => typeof x === 'number' && Number.isFinite(x)) ? (m as Matrix) : null;
+}
+
+/**
+ * 연산자 목록의 그림 연산(paintImageXObject)마다 그 그림이 쪽 상자 면적에서 차지하는 비율(0~1) — 순수.
+ *
+ * pdfjs 의 화면 그리기(canvas.js)가 변환 행렬을 다루는 방식을 따른다: save/restore 로 쌓고 되돌리고, transform 은
+ * 곱하고, 폼 XObject 는 begin 에서 save + 폼 행렬, end 에서 restore. 그룹(beginGroup/endGroup)은 행렬을 바꾸지
+ * 않는다(폼 행렬은 뒤따르는 paintFormXObjectBegin 이 곱한다). 그림은 단위 정사각형을 현재 행렬로 옮긴 자리에
+ * 그려진다 — 그 상의 축 정렬 상자를 쪽 상자와 겹친 면적으로 잰다.
+ *
+ * 모르는 것은 0(= 쪽을 덮지 않는다 → 빼지 않는다)으로 둔다: 쪽 상자가 없거나, 주석(annotation) 안의 그림(주석은
+ * 쪽 기준 행렬을 새로 깐다) 등. 판정을 못 하면 종전대로 Vision 에 보낸다 — 빼는 쪽이 내용 손실이라 더 비싸다.
+ */
+export function imageCoverageByOp(
+  ops: { fnArray: ArrayLike<number>; argsArray: ArrayLike<unknown> },
+  codes: Partial<Record<
+    'save' | 'restore' | 'transform' | 'paintFormXObjectBegin' | 'paintFormXObjectEnd'
+    | 'beginGroup' | 'endGroup' | 'beginAnnotation' | 'endAnnotation' | 'paintImageXObject', number>>,
+  view: ArrayLike<number> | null | undefined,
+): Map<number, number> {
+  const out = new Map<number, number>();
+  const box = view && view.length === 4 ? Array.from(view) : null;
+  const vx0 = box ? Math.min(box[0]!, box[2]!) : 0;
+  const vx1 = box ? Math.max(box[0]!, box[2]!) : 0;
+  const vy0 = box ? Math.min(box[1]!, box[3]!) : 0;
+  const vy1 = box ? Math.max(box[1]!, box[3]!) : 0;
+  const viewArea = (vx1 - vx0) * (vy1 - vy0);
+  let ctm: Matrix = [1, 0, 0, 1, 0, 0];
+  const stack: Matrix[] = [];
+  let annotationDepth = 0;
+  for (let j = 0; j < ops.fnArray.length; j++) {
+    const fn = ops.fnArray[j];
+    const args = ops.argsArray[j] as unknown[] | undefined;
+    if (fn === codes.save || fn === codes.beginGroup) {
+      stack.push(ctm);
+    } else if (fn === codes.restore || fn === codes.endGroup || fn === codes.paintFormXObjectEnd) {
+      ctm = stack.pop() ?? ctm;
+    } else if (fn === codes.transform) {
+      const m = asMatrix(args);
+      if (m) ctm = composeMatrix(ctm, m);
+    } else if (fn === codes.paintFormXObjectBegin) {
+      stack.push(ctm);
+      const m = asMatrix(Array.isArray(args) ? args[0] : null);
+      if (m) ctm = composeMatrix(ctm, m);
+    } else if (fn === codes.beginAnnotation) {
+      stack.push(ctm);
+      annotationDepth++;
+    } else if (fn === codes.endAnnotation) {
+      ctm = stack.pop() ?? ctm;
+      annotationDepth = Math.max(0, annotationDepth - 1);
+    } else if (fn === codes.paintImageXObject) {
+      if (!box || viewArea <= 0 || annotationDepth > 0) { out.set(j, 0); continue; }
+      const [a, b, c, d, e, f] = ctm;
+      const xs = [e, a + e, c + e, a + c + e];
+      const ys = [f, b + f, d + f, b + d + f];
+      const ix = Math.max(0, Math.min(Math.max(...xs), vx1) - Math.max(Math.min(...xs), vx0));
+      const iy = Math.max(0, Math.min(Math.max(...ys), vy1) - Math.max(Math.min(...ys), vy0));
+      out.set(j, Math.min(1, (ix * iy) / viewArea));
+    }
+  }
+  return out;
+}
+
+/** 공백을 뺀 글자 수가 PAGE_COVER_MIN_TEXT_CHARS 이상인가 — "이미 텍스트가 추출된 쪽". */
+function hasSubstantialText(text: string): boolean {
+  return text.replace(/\s+/g, '').length >= PAGE_COVER_MIN_TEXT_CHARS;
+}
+
+/**
+ * pdfjs 가 그림을 둔 저장소 — pdfjs 자신의 규칙(canvas.js getObject)과 같다: `g_` 로 시작하는 id 는 문서 공용
+ * 저장소(commonObjs), 나머지는 쪽 저장소(objs).
+ *
+ * QA36: 종전에는 항상 `page.objs` 를 봤다. pdfjs 는 두 쪽 이상이 쓰는 그림(GlobalImageCache)을 그 다음 쪽부터
+ * `g_…` id 로 보내고 픽셀을 commonObjs 에 두는데, `objs.get(g_…)` 는 콜백을 영영 부르지 않는다 — 참조마다 1초
+ * 시간 초과가 쪽 안에서 직렬로 쌓였다(200쪽 합성 덱 417회 · +42초, 공유 아이콘을 20번 그린 쪽 20.2초).
+ */
+function pdfjsObjectStore(page: PDFPageProxy, objId: string): PDFPageProxy['objs'] | undefined {
+  return objId.startsWith('g_') ? page.commonObjs : page.objs;
+}
+
 async function extractPageImages(
   page: PDFPageProxy,
   pageIndex: number,
-  /** 문서 전체에서 **검사한** 이미지 수(채택 여부 무관) — 호출자가 공유해 예산으로 쓴다(QA23). */
-  stats?: { examined: number },
+  /** 문서 전체 그림 예산 — 호출자(parsePdf)가 모든 쪽에 같은 객체를 넘긴다. */
+  budget: ImageBudget,
+  /**
+   * 이 쪽의 조립된 텍스트. 쪽을 덮는 그림을 만났을 때만 기다린다 — 연산자 목록과 텍스트 추출은 종전처럼 동시에 돈다.
+   * 실패(reject)하면 이 함수도 실패한다 → 호출자가 이 쪽 그림을 [] 로 둔다(텍스트가 실패한 쪽은 어차피 빈 쪽이 된다).
+   */
+  pageText: Promise<string>,
 ): Promise<PageImage[]> {
   const { OPS } = await loadPdfjs(); // 메모이즈됨 — parsePdf 가 이미 로드해 즉시 반환
   // getOperatorList 는 pdfjs 내부 content stream 파싱을 수행 — 손상된 PDF 에서 hang 가능.
@@ -990,6 +1175,9 @@ async function extractPageImages(
   }
   const ops = opsOrEmpty as Awaited<ReturnType<typeof page.getOperatorList>>;
   const images: PageImage[] = [];
+  // QA36(High): 그림마다 쪽 면적 대비 차지하는 비율 — 텍스트가 이미 있는 쪽의 쪽 전체 그림을 빼는 데 쓴다.
+  const coverage = imageCoverageByOp(ops, OPS, page.view);
+  let textAlreadyExtracted: boolean | null = null;
 
   for (let j = 0; j < ops.fnArray.length && images.length < MAX_IMAGES_PER_PAGE; j++) {
     if (ops.fnArray[j] !== OPS.paintImageXObject) continue;
@@ -1003,9 +1191,24 @@ async function extractPageImages(
     // 호출하지 않아 1s 타임아웃까지 낭비하는 dead path 가 되므로 사전 거절.
     if (!Array.isArray(args) || typeof args[0] !== 'string' || args[0].length === 0) continue;
     const imageName = args[0];
+    // QA36: 이미 가져온 그림의 반복 참조는 건너뛴다 — 세지도 않는다(ImageBudget 참조).
+    if (budget.seenObjIds.has(imageName)) continue;
+    // QA36(High): 텍스트가 이미 추출된 쪽의 "쪽을 덮는 그림"(검색 가능한 스캔의 쪽 사진)은 본문과 같은 내용이다 —
+    // 가져오지도, 세지도 않는다(예산 · 안내와 무관). 같은 그림이 텍스트 없는 쪽에도 나오면 거기서는 다시 판정한다
+    // (seenObjIds 에 넣지 않는다). 텍스트 층이 없는 쪽 — OCR 하는 문서 전체, 또는 본문 문서 속 스캔 쪽 — 의 쪽
+    // 그림은 종전대로 남긴다: 그 경로가 그 쪽의 도표 · 사진 설명을 얻는 유일한 길이다(의도된 설계).
+    if ((coverage.get(j) ?? 0) >= PAGE_COVER_RATIO) {
+      if (textAlreadyExtracted === null) textAlreadyExtracted = hasSubstantialText(await pageText);
+      if (textAlreadyExtracted) continue;
+    }
+    const store = pdfjsObjectStore(page, imageName);
+    if (!store) continue;
     // 여기서부터가 비싼 구간(objs.get → 디코딩 → 캔버스 → base64). 채택되든 거절되든 "본 것"으로
     // 센다 — 거절만 반복되는 문서(고해상 스캔·반복 로고)에서 작업량이 무한히 늘지 않도록.
-    if (stats) stats.examined++;
+    // QA36: 확인과 증가를 await 없이 붙여 둔다 — 같은 배치의 쪽들이 동시에 돌아도 예산을 넘기지 않는다.
+    if (budget.examined >= MAX_EXAMINED_IMAGES) { budget.exceeded = true; break; }
+    budget.examined++;
+    budget.seenObjIds.add(imageName);
     let imgData: PdfjsImage | null = null;
     try {
       imgData = await new Promise<PdfjsImage>((resolve, reject) => {
@@ -1013,7 +1216,7 @@ async function extractPageImages(
         const timer = setTimeout(() => {
           if (!settled) { settled = true; reject(new Error('timeout')); }
         }, 1000);
-        page.objs.get(imageName, (obj: unknown) => {
+        store.get(imageName, (obj: unknown) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
@@ -1031,6 +1234,9 @@ async function extractPageImages(
     if (pixels > MAX_IMAGE_PIXELS) continue; // OOM 방지
     // RGBA 변환 출력 크기 체크 (CMYK 등 배치 병렬 처리 시 메모리 보호)
     if (pixels * 4 > 16 * 1024 * 1024) continue; // 16MB per image
+    // QA36: 채택 슬롯도 그림마다 확인한다 — 다른 쪽이 그동안 다 채웠으면 디코딩(가장 비싼 단계) 전에 멈추고
+    // 표식을 세운다. 크기 규칙을 통과한 그림만 여기 온다(아이콘 때문에 안내가 뜨지 않는다).
+    if (budget.accepted() + images.length >= MAX_TOTAL_IMAGES) { budget.exceeded = true; break; }
 
     try {
       const base64 = await imageToBase64(imgData);

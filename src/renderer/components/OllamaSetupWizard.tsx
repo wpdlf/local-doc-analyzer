@@ -4,7 +4,7 @@ import { useT, t as translate, translateMainProgress, translateMainError } from 
 import type { MainProgressEvent } from '../lib/i18n';
 import type { AppErrorCode } from '../types';
 import { INITIAL_INSTALL_MODELS, OPTIONAL_KOREAN_MODEL, missingInitialModels } from '../types';
-import { keepLegacyDefaultModel } from '../lib/default-model';
+import { keepLegacyDefaultModel, switchToInstalledDefaultModel, modelSwitchedMessage } from '../lib/default-model';
 
 type SetupStep = 'welcome' | 'progress' | 'done' | 'error';
 
@@ -21,6 +21,7 @@ export function OllamaSetupWizard() {
   const setOllamaStatus = useAppStore((s) => s.setOllamaStatus);
   const setView = useAppStore((s) => s.setView);
   const setError = useAppStore((s) => s.setError);
+  const setNotice = useAppStore((s) => s.setNotice);
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const t = useT();
@@ -55,6 +56,11 @@ export function OllamaSetupWizard() {
     : translateMainProgress(progress.ev);
   const [errorCode, setErrorCode] = useState<AppErrorCode | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  // QA36: 받기가 오래된 Ollama 때문에 거절됐다(main 의 pullNeedsNewerOllama). 이때 처방은 디스크 · 네트워크가
+  // 아니라 Ollama 업데이트다 — "다시 시도" 는 이미 설치된 Ollama 를 건너뛰므로 그것만으로는 같은 실패가 되풀이된다.
+  // 업데이트 자체는 사용자가 한다: 설치 경로(install IPC)를 재사용하지 않는 이유는 macOS 쪽이 `brew install`
+  // 이라 이미 깔린 Ollama 를 올리지 않고 성공을 보고하기 때문이다.
+  const [ollamaOutdated, setOllamaOutdated] = useState(false);
   // 한국어 특화 모델(exaone3.5, 약 4.8GB) 선택 설치 — 기본 해제로 첫 설치 용량을 줄인다.
   // 체크박스는 welcome 단계에서만 노출되므로 진행 중 설치 목록이 바뀌지 않는다.
   const [includeKorean, setIncludeKorean] = useState(false);
@@ -118,6 +124,7 @@ export function OllamaSetupWizard() {
     setStep('progress');
     setErrorCode(null);
     setErrorMsg('');
+    setOllamaOutdated(false);
     setItemStatuses(Array.from({ length: 2 + installModels.length }, () => 'pending' as SetupItemStatus));
 
     try {
@@ -181,6 +188,7 @@ export function OllamaSetupWizard() {
         if (cancelledRef.current) return;
         if (!pullResult.success) {
           updateItem(itemIndex, 'error');
+          setOllamaOutdated(pullResult.errorKey === 'pullNeedsNewerOllama');
           handleError('MODEL_PULL_FAIL', translateMainError(pullResult, t('setup.modelDownloadFail', { model: modelName })));
           return;
         }
@@ -208,10 +216,19 @@ export function OllamaSetupWizard() {
       // 새 기본 모델을 건너뛴 기기(위 stillMissing)는 설정도 쓰던 모델로 맞춘다 — 안 맞추면 설치는
       // "완료" 인데 첫 요약이 깔리지 않은 모델을 찾아 실패한다.
       keepLegacyDefaultModel(finalStatus.models);
+      // QA36: 설정의 모델이 아예 깔려 있지 않으면(저장해 둔 'gemma3' 을 지운 뒤 다시 설치한 경우 등) 설치된 기본
+      // 모델로 맞추고 알린다 — 위 고정은 설정이 새 기본값일 때만 본다. 기동(App)도 같은 함수를 부른다.
+      const switchedFrom = switchToInstalledDefaultModel(finalStatus.models);
       setError(null);
       setStep('done');
 
-      doneTimerRef.current = setTimeout(() => setView('main'), 1500);
+      doneTimerRef.current = setTimeout(() => {
+        setView('main');
+        // 마법사 화면에는 알림 띠가 없다 — 본 화면으로 넘어갈 때 띄운다.
+        if (switchedFrom) {
+          setNotice({ message: modelSwitchedMessage(switchedFrom) });
+        }
+      }, 1500);
     } catch (err) {
       if (cancelledRef.current) return;
       handleError(
@@ -368,7 +385,9 @@ export function OllamaSetupWizard() {
           <div className="text-center">
             {/* a11y M3: 설치 실패를 SR 에 즉시 통지 */}
             <p className="text-red-600 dark:text-red-400 mb-2" role="alert">{errorMsg}</p>
-            {errorCode && errorHints[errorCode] && (
+            {ollamaOutdated ? (
+              <p className="text-gray-500 dark:text-gray-400 text-sm mb-4">{t('setup.hint.ollamaOutdated')}</p>
+            ) : errorCode && errorHints[errorCode] && (
               <p className="text-gray-500 dark:text-gray-400 text-sm mb-4">{errorHints[errorCode]}</p>
             )}
             <p className="text-gray-500 dark:text-gray-400 text-sm mb-4">
@@ -377,11 +396,17 @@ export function OllamaSetupWizard() {
                 https://ollama.com
               </button>
             </p>
-            <div className="flex gap-3 justify-center">
-              <button onClick={startSetup} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors">
+            {/* 버튼이 셋(오래된 Ollama 안내)일 때 영어 문구가 max-w-md 안에서 버튼 속 두 줄로 꺾였다 — 글자는 꺾지 않고 버튼째 다음 줄로 넘긴다. */}
+            <div className="flex flex-wrap gap-3 justify-center">
+              {ollamaOutdated && (
+                <button onClick={() => window.electronAPI.openExternal('https://ollama.com/download')} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors whitespace-nowrap">
+                  {t('setup.updateOllama')}
+                </button>
+              )}
+              <button onClick={startSetup} className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors whitespace-nowrap">
                 {t('common.retry')}
               </button>
-              <button onClick={() => setView('settings')} className="px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 rounded hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
+              <button onClick={() => setView('settings')} className="px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 rounded hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors whitespace-nowrap">
                 {t('setup.otherProvider')}
               </button>
             </div>

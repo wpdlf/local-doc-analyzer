@@ -13,14 +13,24 @@ import { renderHook, act, cleanup } from '@testing-library/react';
 const M = vi.hoisted(() => ({
   prompt: '', empty: false, onToken: null as null | (() => void),
   throwAfter: null as number | null,
+  // QA36(R-2): 검증이 문장을 볼 수 있을 만큼 긴 초안(지정 시 이것 한 토큰만 낸다) · 보낸 프롬프트 전부.
+  draft: null as string | null,
+  prompts: [] as string[],
+  // QA36(R-5): run 단위 절단·차단 플래그(실제 AiClient 의 게터와 같은 모양).
+  truncated: false, inputTruncated: false, blocked: false,
 }));
 vi.mock('../ai-client', () => ({
   AiClient: class {
+    get lastTruncated() { return M.truncated; }
+    get lastInputTruncated() { return M.inputTruncated; }
+    get lastBlocked() { return M.blocked; }
     prepareSummarize() { return 'req-1'; }
     // eslint-disable-next-line require-yield
     async *summarize(prompt: string) {
       M.prompt = prompt;
+      M.prompts.push(prompt);
       if (M.empty) return;
+      if (M.draft !== null) { yield M.draft; return; }
       if (M.throwAfter === 0) throw new Error('스트림 중단');
       yield '답변';
       if (M.throwAfter === 1) throw new Error('스트림 중단');
@@ -45,6 +55,8 @@ vi.stubGlobal('crypto', { randomUUID: () => 'test-uuid' });
 import { useQa } from '../use-qa';
 import { useAppStore } from '../store';
 import { VectorStore } from '../vector-store';
+import { t } from '../i18n';
+import { parseCitations } from '../citation';
 
 const MODEL = 'm';
 
@@ -104,6 +116,11 @@ beforeEach(() => {
   M.empty = false;
   M.onToken = null;
   M.throwAfter = null;
+  M.draft = null;
+  M.prompts = [];
+  M.truncated = false;
+  M.inputTruncated = false;
+  M.blocked = false;
   mockEmbed.mockResolvedValue({ success: true, embeddings: [[1, 0, 0]], model: MODEL });
   mockSessionList.mockResolvedValue([manifestEntry('b'.repeat(64), MODEL, 3)]);
   mockSessionLoad.mockResolvedValue(betaBlob());
@@ -166,6 +183,73 @@ describe('handleAsk — 중단된 요청이 검증 스피너를 켜 두지 않�
     await act(async () => { await result.current.handleAsk('중단될 질문'); });
 
     expect(useAppStore.getState().qaVerifying, '중단된 요청이 검증 스피너를 켜 두었다').toBe(false);
+  });
+});
+
+// QA36(R-2): 다듬기 프롬프트가 요약 언어를 받는가 — buildRefinePrompt 순수 테스트만으로는 handleAsk 가
+// 언어를 넘기지 않아도 전부 초록이다(이 저장소가 반복해 겪은 "배선 무보호").
+describe('handleAsk — 답변 다듬기는 요약 언어로 지시한다 (QA36 R-2)', () => {
+  it('요약 언어가 zh 면 다듬기 지시 블록에 한국어가 없다', async () => {
+    seed(false);
+    useAppStore.setState({
+      settings: { ...useAppStore.getState().settings, enableAnswerVerification: true, summaryLanguage: 'zh' },
+    });
+    const DRAFT = '无收益水比例从百分之十九点二降至百分之十五点七，这一变化非常显著。合作社认为声学检漏技术发现了大量隐蔽漏点。';
+    M.draft = DRAFT;
+    // 모든 임베딩이 인덱스와 직교 → 질문 검색은 키워드 폴백, 초안 문장은 전부 약문장 → 다듬기 실행.
+    mockEmbed.mockImplementation(async (texts: string[]) => ({
+      success: true, embeddings: texts.map(() => [0, 1, 0]), model: MODEL,
+    }));
+
+    const { result } = renderHook(() => useQa());
+    await act(async () => { await result.current.handleAsk('无收益水比例下降了多少？'); });
+
+    expect(M.prompts, '다듬기 단계가 실행되지 않았다(픽스처 점검)').toHaveLength(2);
+    const refine = M.prompts[1]!;
+    const instruction = refine.slice(refine.lastIndexOf(DRAFT) + DRAFT.length);
+    expect(instruction, '다듬기 지시가 한국어다 — 작은 모델이 답을 한국어로 바꾼다').not.toMatch(/[가-힣]/);
+    expect(instruction).toMatch(/中文/);
+  });
+});
+
+// QA36(R-5, Low): Q&A 답변 커밋이 run 의 절단·차단 신호(lastTruncated · lastInputTruncated ·
+// lastBlocked)를 읽지 않아, 출력 한도에 걸리거나 안전 필터로 멈춘 답이 완성본처럼 대화에 남았다
+// (요약은 같은 신호로 본문 말미에 표식을 단다 — 같은 규칙).
+describe('handleAsk — 잘리거나 멈춘 답변에 표식을 단다 (QA36 R-5)', () => {
+  it.each([
+    ['출력 한도', 'truncated', 'qa.outputLimitMarker'],
+    ['컨텍스트 초과', 'inputTruncated', 'qa.contextOverflowMarker'],
+    ['안전 필터 정지', 'blocked', 'qa.blockedMarker'],
+  ] as const)('%s → 답변 말미에 표식', async (_label, flag, key) => {
+    seed(false);
+    M[flag] = true;
+    const { result } = renderHook(() => useQa());
+    await act(async () => { await result.current.handleAsk('질문'); });
+    const content = useAppStore.getState().qaMessages.at(-1)?.content ?? '';
+    expect(content).toContain('답변 본문');
+    expect(content.trimEnd().endsWith(t(key)), '잘린 답변이 완성본처럼 남았다').toBe(true);
+  });
+
+  it('정상 완주 답변에는 표식이 없다', async () => {
+    seed(false);
+    const { result } = renderHook(() => useQa());
+    await act(async () => { await result.current.handleAsk('질문'); });
+    const content = useAppStore.getState().qaMessages.at(-1)?.content ?? '';
+    expect(content).toBe('답변 본문');
+  });
+
+  it('표식 문구는 본문 말미 대괄호 한 줄 규약을 지키고 인용으로 파싱되지 않는다', () => {
+    for (const lang of ['ko', 'en'] as const) {
+      useAppStore.setState((s) => ({ settings: { ...s.settings, uiLanguage: lang } }));
+      for (const key of ['qa.outputLimitMarker', 'qa.contextOverflowMarker', 'qa.blockedMarker'] as const) {
+        const marker = t(key);
+        expect(marker, `${lang}/${key}: 미정의 키`).not.toBe(key.split('.')[1]);
+        expect(marker.startsWith('[') && marker.endsWith(']'), `${lang}/${key}`).toBe(true);
+        expect(marker).not.toContain('\n');
+        expect(parseCitations(marker).some((seg) => seg.type === 'citation'), `${lang}/${key}`).toBe(false);
+      }
+    }
+    useAppStore.setState((s) => ({ settings: { ...s.settings, uiLanguage: 'ko' } }));
   });
 });
 

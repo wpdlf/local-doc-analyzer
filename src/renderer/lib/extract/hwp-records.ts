@@ -43,11 +43,24 @@ export function readUtf16(b: Uint8Array, o: number, count: number): string {
   return s;
 }
 
-/** 레코드 헤더(u32): tag bit0-9 · level bit10-19 · size bit20-31(0xFFF 면 다음 u32 가 크기). */
-export function parseRecords(bytes: Uint8Array): HwpRecord[] {
+/**
+ * 레코드 하나가 힙에 차지하는 크기의 근사(바이트) — 객체 + data 뷰(subarray) + children 배열. 실측 213B(Node 24,
+ * 크기 0 레코드 100만 개)를 올려 잡았다. QA36: 크기 0 레코드는 4바이트라 deflate 로 ~1000:1 이고, 푼 바이트만
+ * 세면 300MB 예산 안에서 레코드가 수천만 개가 되어(31KB 스트림 → 힙 1GB) 렌더러가 OOM 으로 죽었다. 레코드도
+ * 같은 예산에서 빼므로 예산이 곧 메모리 상한이고, 레코드 수는 문서 전체 ~120만 개로 묶인다. 실물 .hwp 는
+ * DocInfo 를 합쳐 386개(레코드당 25B)라 비용은 ~0.1MB 다.
+ */
+export const RECORD_COST = 256;
+
+/**
+ * 레코드 헤더(u32): tag bit0-9 · level bit10-19 · size bit20-31(0xFFF 면 다음 u32 가 크기).
+ * budget 을 주면 레코드마다 RECORD_COST 를 빼고, 넘으면 다 만들기 전에 DOC_TOO_LARGE.
+ */
+export function parseRecords(bytes: Uint8Array, budget?: InflateBudget): HwpRecord[] {
   const out: HwpRecord[] = [];
   let p = 0;
   while (p < bytes.length) {
+    if (budget && (budget.remaining -= RECORD_COST) < 0) extractFail('DOC_TOO_LARGE', 'record count exceeded');
     if (p + 4 > bytes.length) extractFail('DOC_CORRUPT', 'truncated record header');
     const h = u32(bytes, p);
     p += 4;
@@ -84,7 +97,18 @@ export function buildTree(flat: HwpRecord[]): HwpRecord[] {
  */
 export interface InflateBudget {
   remaining: number;
+  /**
+   * 압축 해제에 더 쓸 수 있는 시간(ms) — 문서 전체 누적. push 마다 걸린 시간을 빼고, 넣은 입력·낸 출력 MB 당
+   * INFLATE_MS_PER_MB 만큼 늘린다. 비어 있으면 첫 호출이 INFLATE_TIME_BASE_MS 로 채운다. 0 아래로 내려가면 DOC_CORRUPT.
+   */
+  timeMs?: number;
 }
+
+/**
+ * 오래 걸리는 동기 구간 사이에 부르는 양보 지점 — 양보할 때가 됐으면 양보 후 취소를 확인하는 Promise, 아니면
+ * undefined(기다리지 않는다). 추출기가 문서마다 하나를 만들어 압축 해제와 본문 처리가 같이 쓴다.
+ */
+export type Pace = () => Promise<void> | undefined;
 
 /**
  * 스트림을 읽은 만큼 예산에서 뺀다. CFB 는 여러 디렉터리 항목이 한 섹터 체인을 가리킬 수 있어(체인 순환 검사는
@@ -97,10 +121,28 @@ export function chargeRead(raw: Uint8Array, budget: InflateBudget): Uint8Array {
 }
 
 /**
- * 입력을 이 크기로 잘라 넣는다. fflate 는 push 한 번의 출력을 한 번에 내므로, 통째로 넣으면 폭탄이 다 풀린
- * 뒤에야 크기를 셀 수 있다. 16KB 입력의 최대 출력(deflate 최대 비율 ~1032:1)은 ~16.5MB 라 상한 초과분도 그만큼으로 묶인다.
+ * 한 번에 밀어 넣는 입력의 **최대** 크기. fflate 는 push 한 번의 출력을 한 번에 내므로, 통째로 넣으면 폭탄이 다
+ * 풀린 뒤에야 크기를 셀 수 있다. 16KB 입력의 최대 출력(deflate 최대 비율 ~1032:1)은 ~16.5MB 라 상한 초과분도
+ * 그만큼으로 묶인다.
  */
-const INFLATE_CHUNK = 16 * 1024;
+export const INFLATE_CHUNK = 16 * 1024;
+/**
+ * 청크는 INFLATE_CHUNK_MIN 에서 시작해 push 가 빠르면 두 배로 키우고, SLOW_PUSH_MS 를 넘으면 반으로 줄인다.
+ * QA36: 출력 0 인 동적 허프만 블록(~29B)마다 fflate 가 32768칸 표를 둘 새로 만들어(~0.2ms) 16KB push 하나가
+ * ~125ms 였다. 정상 스트림은 push 가 짧아 곧 16KB 로 자란다(작게 고정하면 push 마다 드는 fflate 의 160KB
+ * 버퍼 할당 때문에 텍스트형 스트림이 2~4배 느려진다).
+ */
+const INFLATE_CHUNK_MIN = 1024;
+const SLOW_PUSH_MS = 8;
+/**
+ * 압축 해제 작업 시간 허용치 — 문서마다 INFLATE_TIME_BASE_MS 로 시작해, 넣은 입력과 낸 출력 MB 당
+ * INFLATE_MS_PER_MB 씩 늘어난다(InflateBudget.timeMs). 정상 스트림은 이 기기에서 MB 당 2~16ms(청크가 작을 때
+ * 최대 28ms)라 허용치가 줄지 않는다. 출력 0 블록 반복은 입력 MB 당 ~7,600ms 라 기본 허용치를 ~0.13MB 에서
+ * 다 쓰고 DOC_CORRUPT 가 된다 — 유효한 deflate 지만 정상 작성기는 만들지 않는 모양이다(블록 수를 직접 셀 수 없어
+ * 걸린 시간으로 잰다. 양보 사이 시간은 세지 않는다).
+ */
+export const INFLATE_TIME_BASE_MS = 1_000;
+const INFLATE_MS_PER_MB = 100;
 
 /**
  * fflate 0.8 Inflate 의 내부 상태 — `s.f` 는 마지막 블록(BFINAL) 표시, `s.l` 은 진행 중인 허프만 블록의 표.
@@ -123,8 +165,11 @@ function streamEnded(inflate: Inflate): boolean {
  * 끝을 "출력 0 인 push" 로 가리면 틀린다 — 저장(무압축) 블록은 블록 전체(최대 64KB)가 모일 때까지 16KB push 에
  * 출력이 0 이다. 그래서 fflate 내부 상태를 타입 캐스트로 읽는다. fflate 를 올려 구조가 바뀌면 hwp-records.test 의
  * push 횟수 단언이 깨져 알려 준다.
+ *
+ * QA36: 비동기다 — push 사이마다 pace 를 불러 렌더러에 양보하고 취소를 본다(출력 0 블록 반복이 1MB 에 9.9초 동기
+ * 정지였다). 작업량은 시간 허용치(InflateBudget.timeMs)로 묶는다.
  */
-export function inflateBudgeted(raw: Uint8Array, budget: InflateBudget): Uint8Array {
+export async function inflateBudgeted(raw: Uint8Array, budget: InflateBudget, pace?: Pace): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
   let total = 0;
   const inflate = new Inflate((chunk: Uint8Array) => {
@@ -133,14 +178,29 @@ export function inflateBudgeted(raw: Uint8Array, budget: InflateBudget): Uint8Ar
     total += chunk.length;
     parts.push(chunk);
   });
-  try {
-    if (raw.length === 0) inflate.push(raw, true);
-    for (let i = 0; i < raw.length && !streamEnded(inflate); i += INFLATE_CHUNK) {
-      inflate.push(raw.subarray(i, i + INFLATE_CHUNK), i + INFLATE_CHUNK >= raw.length);
+  const push = (chunk: Uint8Array, final: boolean) => {
+    try {
+      inflate.push(chunk, final);
+    } catch (err) {
+      if ((err as { code?: unknown }).code === 'DOC_TOO_LARGE') throw err;
+      extractFail('DOC_CORRUPT', 'inflate failed');
     }
-  } catch (err) {
-    if ((err as { code?: unknown }).code === 'DOC_TOO_LARGE') throw err;
-    extractFail('DOC_CORRUPT', 'inflate failed');
+  };
+  budget.timeMs ??= INFLATE_TIME_BASE_MS;
+  if (raw.length === 0) push(raw, true);
+  let size = INFLATE_CHUNK_MIN;
+  for (let i = 0; i < raw.length && !streamEnded(inflate);) {
+    const end = Math.min(raw.length, i + size);
+    const before = total;
+    const t0 = performance.now();
+    push(raw.subarray(i, end), end >= raw.length);
+    const ms = performance.now() - t0;
+    budget.timeMs += ((end - i + total - before) / 1e6) * INFLATE_MS_PER_MB - ms;
+    if (budget.timeMs < 0) extractFail('DOC_CORRUPT', 'inflate work exceeded');
+    size = ms > SLOW_PUSH_MS ? Math.max(INFLATE_CHUNK_MIN, size >> 1) : Math.min(INFLATE_CHUNK, size << 1);
+    i = end;
+    const wait = pace?.();
+    if (wait) await wait;
   }
   const out = new Uint8Array(total);
   let o = 0;

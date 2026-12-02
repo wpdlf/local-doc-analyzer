@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAppStore } from './lib/store';
 import { KOREAN_RECOMMENDED_MODELS, missingInitialModels } from './types';
-import { keepLegacyDefaultModel } from './lib/default-model';
+import { keepLegacyDefaultModel, switchToInstalledDefaultModel, modelSwitchedMessage } from './lib/default-model';
 import { t, useT, translateMainError } from './lib/i18n';
 import { PdfUploader } from './components/PdfUploader';
 import { RecentDocuments } from './components/RecentDocuments';
@@ -182,7 +182,11 @@ export default function App() {
             if (!aborted) setOllamaStatus(partialStatus);
           } catch { /* 무시 */ }
           if (aborted) return;
-          const errorMsg = translateMainError(result, t('app.modelDownloadFailDefault'));
+          // QA36: mainerr.pullFailed 는 "모델 다운로드 실패: {detail}" 로 혼자 서는 문구다 — 아래 문구가 같은 접두를
+          // 이미 달므로 사유만 넣는다(통째로 넣으면 "모델 다운로드 실패: … — 모델 다운로드 실패: …").
+          const errorMsg = result.errorKey === 'pullFailed' && result.errorParams?.detail
+            ? result.errorParams.detail
+            : translateMainError(result, t('app.modelDownloadFailDefault'));
           const message = succeeded.length > 0
             ? t('app.modelDownloadFailPartial', { model, error: errorMsg, succeeded: succeeded.join(', ') })
             : t('app.modelDownloadFail', { model, error: errorMsg });
@@ -197,6 +201,9 @@ export default function App() {
       const updatedStatus = await window.electronAPI.ollama.getStatus();
       if (aborted) return;
       setOllamaStatus(updatedStatus);
+      // 받은 기본 모델이 생겼으니, 깔려 있지 않던 설정 모델을 그것으로 맞춘다(아래 init 의 같은 호출 참조).
+      const switchedAfterPull = switchToInstalledDefaultModel(updatedStatus.models);
+      if (switchedAfterPull) useAppStore.getState().setNotice({ message: modelSwitchedMessage(switchedAfterPull) });
       setBgModelSync(t('app.modelInstallDone'));
       setTimeout(() => { if (!aborted) setBgModelSync(null); }, 3000);
     };
@@ -217,6 +224,10 @@ export default function App() {
           // 기존 설치는 쓰던 모델(gemma3)을 그대로 쓴다 — 설정을 저장한 적 없는 사용자는 업데이트 뒤
           // 모델이 새 기본값으로 읽히는데 그 모델은 깔려 있지 않다. 받기 전에 먼저 고정한다.
           keepLegacyDefaultModel(status.models);
+          // QA36: 설치 마법사는 모델이 하나도 없을 때만 뜬다 — 설정의 모델을 지웠지만 다른 모델은 남은 기기는
+          // 여기서 맞추지 않으면 첫 요약이 "모델 미설치" 로 실패한다. 기본 모델이 아직 없으면 null(아래에서 받은 뒤 다시 본다).
+          const switchedFrom = switchToInstalledDefaultModel(status.models);
+          if (switchedFrom) useAppStore.getState().setNotice({ message: modelSwitchedMessage(switchedFrom) });
           ensureDefaultModels(status.models).catch(() => {
             if (!aborted) setBgModelSync(null);
           });

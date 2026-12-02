@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AiClient } from '../ai-client';
 import { DEFAULT_SETTINGS } from '../../types';
 import { numCtxTimeoutScale, resolveNumCtx } from '../../../shared/ollama-context';
+import type { StreamDoneMeta } from '../../../shared/ai-stream-types';
 
 // window.electronAPI 모킹
 const mockElectronAPI = {
@@ -358,5 +359,38 @@ describe('AiClient', () => {
     // 출력 절단과 **별개의** 축이다 — 한쪽이 다른 쪽을 켜서는 안 된다.
     expect(client.lastTruncated).toBe(false);
     expect(new AiClient(DEFAULT_SETTINGS).lastInputTruncated).toBe(false);
+  });
+
+  // QA36(R-4): main 은 본문 토큰이 나온 **뒤** 안전 필터·인용 거부(Gemini RECITATION·SAFETY, OpenAI
+  // content_filter, Claude refusal)로 멈춘 응답을 거부가 아니라 `ai:done` 의 `blocked` 로 알린다
+  // (이미 받은 본문을 버리지 않기 위해). 받는 자리가 없으면 멈춘 응답이 완성본으로 저장된다.
+  it('summarize() 가 ai:done 의 blocked 를 lastBlocked 로 노출한다 (run sticky, 다른 축과 독립)', async () => {
+    let tokenCallback: ((id: string, token: string) => void) | null = null;
+    let doneCallback: ((id: string, meta?: StreamDoneMeta) => void) | null = null;
+    mockElectronAPI.ai.onToken.mockImplementation((cb) => { tokenCallback = cb; return vi.fn(); });
+    mockElectronAPI.ai.onDone.mockImplementation((cb) => { doneCallback = cb; return vi.fn(); });
+
+    const client = new AiClient(DEFAULT_SETTINGS);
+    const chunk = async (blocked: boolean): Promise<void> => {
+      mockElectronAPI.ai.generate.mockImplementation(async (requestId: string) => {
+        setTimeout(() => {
+          tokenCallback?.(requestId, '본문');
+          doneCallback?.(requestId, blocked ? { blocked: true } : undefined);
+        }, 50);
+        return { success: true };
+      });
+      const requestId = client.prepareSummarize();
+      for await (const _ of client.summarize('chunk', 'full', requestId)) { /* consume */ }
+    };
+
+    await chunk(false);
+    expect(client.lastBlocked).toBe(false);
+    await chunk(true);
+    expect(client.lastBlocked).toBe(true);
+    await chunk(false); // 뒤 청크가 정상이어도 이 run 의 결과는 온전하지 않다
+    expect(client.lastBlocked).toBe(true);
+    expect(client.lastTruncated).toBe(false);
+    expect(client.lastInputTruncated).toBe(false);
+    expect(new AiClient(DEFAULT_SETTINGS).lastBlocked).toBe(false);
   });
 });

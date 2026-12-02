@@ -31,6 +31,11 @@ import {
   mapOllamaHttpError,
   parseVisionResponse,
   finalizeVisionResult,
+  OCR_MAX_CHARS,
+  OCR_MAX_OUTPUT_TOKENS,
+  geminiThinkingPlan,
+  GEMINI_MINIMAL_THINKING_HEADROOM,
+  GEMINI_DEFAULT_THINKING_HEADROOM,
 } from '../ai-service';
 import {
   resolveNumCtx, estimateTokens, numCtxTimeoutScale, __resetStickyNumCtxForTest,
@@ -231,12 +236,13 @@ describe('analyzeImage (callVision → httpPost)', () => {
    * **추정식이 바뀌면 이 창이 조용히 달라진다** — 2026-11-30 에 추정식을 갈아 끼울 때 이 값을
    * 지키는 테스트가 하나도 없었다.
    *  - 이미지 분석(num_predict 300): 서버 기본값과 같은 4096 에 앉는다(쓰지 않을 메모리를 안 잡는다).
-   *  - OCR(num_predict 2000): 이미지 + 출력이 4096 을 넘으므로 8192. 여기서 잘린 결과는 문서
-   *    텍스트로 세션에 굳는다.
+   *  - OCR(num_predict 8192 — QA36, 종전 2000 은 밀집 한국어 쪽을 3,000자에서 잘랐다): 이미지 + 출력이
+   *    12288 에 앉는다. 한국어 요약 기본 경로와 같은 버킷이라 sticky 창을 더 올리지 않는다.
+   *    여기서 잘린 결과는 문서 텍스트로 세션에 굳는다.
    */
   it.each([
     ['이미지 분석', analyzeImage, 300, 4096],
-    ['OCR', analyzeImageForOcr, 2000, 8192],
+    ['OCR', analyzeImageForOcr, 8192, 12288],
   ] as const)('ollama %s 요청은 num_predict %i · num_ctx %i 를 싣는다', async (_label, call, numPredict, numCtx) => {
     let sent: ReturnType<typeof makeReq> | null = null;
     M.httpRequest.mockImplementation((_opts: unknown, cb: (r: unknown) => void) => {
@@ -1090,10 +1096,11 @@ describe('generate → streamRequest (스트리밍)', () => {
 
   // 4-way 파리티(딥다이브): 클라우드 생성 출력 토큰 상한(4096)이 세 프로바이더 모두 요청 바디에
   // 실리는지. 이전엔 Claude/Gemini 만 있고 OpenAI 는 누락돼 출력 길이·비용이 갈렸다.
+  // QA36: Gemini 의 상한은 생각 토큰과 답을 합친 값이라 생각 몫의 여유를 더한다 — **보이는 답**의 자리가 4096 으로 같다.
   it.each([
     ['claude', '"max_tokens":4096', 'data: {"type":"content_block_delta","delta":{"text":"hi"}}\n'],
     ['openai', '"max_tokens":4096', 'data: {"choices":[{"delta":{"content":"hi"}}]}\n'],
-    ['gemini', '"maxOutputTokens":4096', 'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'],
+    ['gemini', `"maxOutputTokens":${4096 + GEMINI_DEFAULT_THINKING_HEADROOM}`, 'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'],
   ] as const)('%s generate 요청 바디에 출력 토큰 상한 포함', async (provider, needle, tokenLine) => {
     let capturedReq: ReturnType<typeof makeReq> | undefined;
     M.httpsRequest.mockImplementation((_o: unknown, cb: (r: unknown) => void) => {
@@ -1283,6 +1290,141 @@ describe('QA30 A-F3: Vision/OCR 빈 응답·차단 감지', () => {
   });
 });
 
+/**
+ * QA36(High): OCR 출력이 출력 상한(2000토큰)에서 잘려도 성공으로 저장됐다.
+ *
+ * 실측(QA36, gemma4:e2b, 합성 한국어 쪽 3,267자): `done_reason: length`, eval 2000, **3,035자에서 끊김**(2/2).
+ * 숫자 표는 ~2,300자에서 상한. 클라우드 max_tokens 2000 도 같은 자리에서 잘린다. 그런데 finalizeVisionResult 는
+ * 본문이 있으면 종료 사유와 무관하게 정상 반환해(과차단 방지) 잘린 쪽이 문서 텍스트로 세션에 굳었다 — 하류의 요약 ·
+ * RAG · 인용 전부가 그 위에서 돈다. 두 가지를 고친다: 예산을 OCR_MAX_CHARS 의 밀집 한국어를 담을 만큼으로, 그리고
+ * 그래도 상한에 걸리면 그 쪽 텍스트 끝에 잘림 표식(`[...]` — OCR_MAX_CHARS 초과와 같은 표식)을 남긴다.
+ */
+describe('QA36: OCR 출력 상한 — 예산과 잘림 표식', () => {
+  const OCR_BODY_SHAPES = [
+    ['ollama', false, (t: string, cut: boolean) => ({ response: t, done: true, done_reason: cut ? 'length' : 'stop' })],
+    ['claude', true, (t: string, cut: boolean) => ({ content: [{ type: 'text', text: t }], stop_reason: cut ? 'max_tokens' : 'end_turn' })],
+    ['openai', true, (t: string, cut: boolean) => ({ choices: [{ message: { content: t }, finish_reason: cut ? 'length' : 'stop' }] })],
+    ['gemini', true, (t: string, cut: boolean) => ({ candidates: [{ content: { parts: [{ text: t }] }, finishReason: cut ? 'MAX_TOKENS' : 'STOP' }] })],
+  ] as const;
+
+  it.each(OCR_BODY_SHAPES)('%s OCR 이 출력 상한에 걸리면 쪽 텍스트 끝에 잘림 표식이 남는다', async (provider, https, shape) => {
+    respond(https ? M.httpsRequest : M.httpRequest, 200, shape('제1절. 지역 교통공사는 보고 기간 동안 버스를 운행하였', true));
+    const text = await analyzeImageForOcr('iVBORimg', provider, 'm', 'http://localhost:11434', 'key');
+    expect(text.startsWith('제1절. 지역 교통공사는')).toBe(true);
+    expect(text.endsWith('\n\n[...]')).toBe(true);
+  });
+
+  it.each(OCR_BODY_SHAPES)('%s OCR 정상 종료에는 표식이 없다', async (provider, https, shape) => {
+    respond(https ? M.httpsRequest : M.httpRequest, 200, shape('제1절. 끝까지 추출된 쪽.', false));
+    expect(await analyzeImageForOcr('iVBORimg', provider, 'm', 'http://localhost:11434', 'key')).toBe('제1절. 끝까지 추출된 쪽.');
+  });
+
+  it('이미지 분석(300)은 의도된 짧은 상한이라 표식을 달지 않는다 — 종전 그대로', async () => {
+    respond(M.httpRequest, 200, { response: '차트는 증가 추세를 보인다', done: true, done_reason: 'length' });
+    expect(await analyzeImage('iVBORimg', 'ollama', 'llava', 'http://localhost:11434', undefined)).toBe('차트는 증가 추세를 보인다');
+  });
+
+  it.each([
+    ['claude', '"max_tokens":8192'],
+    ['openai', '"max_tokens":8192'],
+  ] as const)('%s OCR 요청의 출력 상한은 OCR 예산(8192)이다', async (provider, needle) => {
+    let sent: ReturnType<typeof makeReq> | null = null;
+    M.httpsRequest.mockImplementation((_o: unknown, cb: (r: unknown) => void) => {
+      const req = makeReq();
+      sent = req;
+      queueMicrotask(() => {
+        const res = makeRes({ statusCode: 200 });
+        cb(res);
+        const ok = provider === 'claude' ? { content: [{ text: 'ok' }] } : { choices: [{ message: { content: 'ok' } }] };
+        queueMicrotask(() => { res.emit('data', Buffer.from(JSON.stringify(ok))); res.emit('end'); });
+      });
+      return req;
+    });
+    await analyzeImageForOcr('iVBORimg', provider, 'm', 'x', 'key');
+    expect(String((sent as unknown as ReturnType<typeof makeReq>).write.mock.calls[0]![0])).toContain(needle);
+  });
+
+  it('OCR 출력 예산은 OCR_MAX_CHARS 의 밀집 한국어를 담고, 제공 모델의 가장 작은 출력 상한을 넘지 않는다', () => {
+    // 실측 gemma4:e2b 한국어 OCR: 2000토큰에 3,035자 = 1.52자/토큰. OCR_MAX_CHARS 를 다 담으려면 그만큼이 필요하다.
+    expect(OCR_MAX_OUTPUT_TOKENS * 1.52).toBeGreaterThanOrEqual(OCR_MAX_CHARS);
+    // 렌더러 모델 목록에서 출력 상한이 가장 작은 것은 Claude Haiku 3.5(8,192) — 넘기면 OCR 요청이 400 으로 거부된다.
+    expect(OCR_MAX_OUTPUT_TOKENS).toBeLessThanOrEqual(8192);
+  });
+});
+
+/**
+ * QA36: Gemini 의 생각(thinking) 토큰이 출력 상한을 먹었다.
+ *
+ * Gemini 는 maxOutputTokens 가 생각 토큰과 답을 **합친** 상한이고 생각 토큰도 과금된다(공개 문서). 앱의 기본
+ * 모델 gemini-3.5-flash 는 생각이 기본으로 켜져 있어(MEDIUM) 이미지 분석(300)이 MAX_TOKENS 빈 응답으로 끝났고
+ * — preflight 가 실패해 그림을 전부 건너뛴다 —, OCR(종전 2000) · 요약(4096)도 잠식됐다.
+ */
+describe('QA36: Gemini 요청의 thinkingConfig 와 출력 여유', () => {
+  const geminiBody = async (run: () => Promise<unknown>, sse: boolean): Promise<{ generationConfig: Record<string, unknown> }> => {
+    let sent: ReturnType<typeof makeReq> | null = null;
+    M.httpsRequest.mockImplementation((_o: unknown, cb: (r: unknown) => void) => {
+      const req = makeReq();
+      sent = req;
+      queueMicrotask(() => {
+        const res = makeRes({ statusCode: 200 });
+        cb(res);
+        const ok = { candidates: [{ content: { parts: [{ text: '결과' }] }, finishReason: 'STOP' }] };
+        queueMicrotask(() => { res.emit('data', Buffer.from(sse ? `data: ${JSON.stringify(ok)}\n` : JSON.stringify(ok))); res.emit('end'); });
+      });
+      return req;
+    });
+    await run();
+    return JSON.parse(String((sent as unknown as ReturnType<typeof makeReq>).write.mock.calls[0]![0]));
+  };
+  const summarize = (model: string) => () => generate('gt', { text: 'x', type: 'full', provider: 'gemini', model, ollamaBaseUrl: 'http://localhost:11434' }, 'key', makeWin() as never);
+  const image = (model: string) => () => analyzeImage('iVBORimg', 'gemini', model, 'x', 'key');
+  const ocr = (model: string) => () => analyzeImageForOcr('iVBORimg', 'gemini', model, 'x', 'key');
+
+  // 생각 수준 MINIMAL 을 받는 모델(문서의 모델별 표) — 끈 것에 가장 가깝다. 앱 목록의 3.5 Flash · 3.1 Flash-Lite 가 여기다.
+  it.each([
+    ['요약', summarize, true, 4096],
+    ['이미지 분석', image, false, 300],
+    ['OCR', ocr, false, 8192],
+  ] as const)('gemini-3.5-flash %s 요청은 thinkingLevel MINIMAL 을 싣고, 출력 상한에 생각 몫을 더한다', async (_l, call, sse, base) => {
+    const { generationConfig } = await geminiBody(call('gemini-3.5-flash'), sse);
+    expect(generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect(generationConfig.maxOutputTokens).toBe(base + GEMINI_MINIMAL_THINKING_HEADROOM);
+  });
+
+  it('gemini-3.1-flash-lite 도 MINIMAL', async () => {
+    const { generationConfig } = await geminiBody(image('gemini-3.1-flash-lite'), false);
+    expect(generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+  });
+
+  // gemini-2.5-pro 는 생각을 끌 수 없고(예산 128~32768), 지금은 요청이 Gemini 3 모델로 넘겨진다 — Gemini 3 에 예산을
+  // 보내면 간헐 400, 2.5 에 생각 수준을 보내면 400 이다. 어느 쪽도 안전하지 않으니 설정은 싣지 않고 여유만 준다.
+  it.each([
+    ['이미지 분석', image, false, 300],
+    ['요약', summarize, true, 4096],
+  ] as const)('gemini-2.5-pro %s 요청은 thinkingConfig 없이 기본 생각 상한만큼 여유를 더한다', async (_l, call, sse, base) => {
+    const { generationConfig } = await geminiBody(call('gemini-2.5-pro'), sse);
+    expect('thinkingConfig' in generationConfig).toBe(false);
+    expect(generationConfig.maxOutputTokens).toBe(base + GEMINI_DEFAULT_THINKING_HEADROOM);
+  });
+
+  it('어떤 모델에도 thinkingBudget 은 보내지 않는다 (Gemini 3 에서 폐기 — 간헐 400)', async () => {
+    for (const m of ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-4-neon']) {
+      const { generationConfig } = await geminiBody(image(m), false);
+      expect(JSON.stringify(generationConfig), m).not.toContain('thinkingBudget');
+    }
+  });
+
+  it('geminiThinkingPlan — MINIMAL 을 문서가 확인한 모델에만 쓴다', () => {
+    for (const m of ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3-flash-preview']) {
+      expect(geminiThinkingPlan(m).thinkingConfig, m).toEqual({ thinkingLevel: 'MINIMAL' });
+    }
+    // MINIMAL 을 받지 않는 모델(3.8 Flash · 3.1 Pro · Gemini 4)이나 모르는 모델에 보내면 400 이다.
+    for (const m of ['gemini-3.8-flash', 'gemini-3.1-pro-preview', 'gemini-4-neon', 'gemini-2.5-pro', 'gemini-3.5-flash-image', 'm']) {
+      expect(geminiThinkingPlan(m).thinkingConfig, m).toBeUndefined();
+    }
+  });
+});
+
 // QA30(A-F4): Vision/OCR 경로의 401 이 code/errorKey 없이 나가 "OCR 실패" 로 둔갑하던 것.
 describe('QA30 A-F4: Vision/OCR 401 은 auth 로 구분된다', () => {
   it('claude vision 401 → API_KEY_INVALID + apiKeyInvalid (generate 401 과 동일 계약)', async () => {
@@ -1323,6 +1465,57 @@ describe('QA30 A-F5: 잘림 표식이 ai:done 에 실린다', () => {
     await generate('tr2', { text: 'x', type: 'full', provider: 'ollama', model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, undefined, win as never);
     expect(win.webContents.send).toHaveBeenCalledWith('ai:done', 'tr2');
     expect(win.webContents.send).not.toHaveBeenCalledWith('ai:done', 'tr2', { truncated: true });
+  });
+});
+
+/**
+ * QA36: 본문이 나온 **뒤에** 안전 필터 · 인용(저작권) 거부로 멈춘 클라우드 스트림이 완성본으로 저장되던 것.
+ *
+ * 차단 판정(detectBlockReason)은 토큰이 0개일 때만 소비되고(과차단 방지 — 위 MAX_TOKENS 테스트가 고정),
+ * 절단 판정은 MAX_TOKENS/length 만 봤다. 그래서 Gemini RECITATION · SAFETY, OpenAI content_filter,
+ * Claude refusal 이 본문 뒤에 오면 **메타 없는 ai:done** — 렌더러는 문장 중간에서 끊긴 요약을 완성본으로 커밋했다.
+ * 거부로 바꾸지 않고(나온 본문은 보존) 절단과 같은 자리의 표식 `blocked` 로 알린다.
+ */
+describe('QA36: 본문 뒤에 차단된 스트림은 ai:done 에 blocked 표식을 싣는다', () => {
+  it.each([
+    ['gemini RECITATION', 'gemini', 'data: {"candidates":[{"content":{"parts":[{"text":"앞부분 요약"}]}}]}\ndata: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"RECITATION"}]}\n'],
+    ['gemini SAFETY', 'gemini', 'data: {"candidates":[{"content":{"parts":[{"text":"앞부분 요약"}]}}]}\ndata: {"candidates":[{"finishReason":"SAFETY","safetyRatings":[]}]}\n'],
+    ['openai content_filter', 'openai', 'data: {"choices":[{"delta":{"content":"앞부분 요약"}}]}\ndata: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\ndata: [DONE]\n'],
+    ['claude refusal', 'claude', 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"앞부분 요약"}}\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null}}\ndata: {"type":"message_stop"}\n'],
+  ] as const)('%s → 본문은 보존하고 ai:done 에 { blocked: true }', async (_label, provider, body) => {
+    stream(M.httpsRequest, body);
+    const win = makeWin();
+    await generate('bl1', { text: 'x', type: 'full', provider, model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never);
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:token', 'bl1', '앞부분 요약');
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:done', 'bl1', { blocked: true });
+    expect(__activeRequestCount()).toBe(0);
+  });
+
+  it('본문 전에 막힌 경우는 종전 오류 경로 그대로 (gemini SAFETY, 0토큰 → BLOCKED reject)', async () => {
+    stream(M.httpsRequest, 'data: {"candidates":[{"finishReason":"SAFETY"}]}\n');
+    const win = makeWin();
+    await expect(
+      generate('bl2', { text: 'x', type: 'full', provider: 'gemini', model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never),
+    ).rejects.toMatchObject({ code: 'BLOCKED', errorParams: { reason: 'SAFETY' } });
+    expect(win.webContents.send.mock.calls.some((c) => c[0] === 'ai:done')).toBe(false);
+  });
+
+  it('출력 한도(MAX_TOKENS)는 차단이 아니다 — truncated 만', async () => {
+    stream(M.httpsRequest, 'data: {"candidates":[{"content":{"parts":[{"text":"부분"}]}}]}\ndata: {"candidates":[{"finishReason":"MAX_TOKENS"}]}\n');
+    const win = makeWin();
+    await generate('bl3', { text: 'x', type: 'full', provider: 'gemini', model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never);
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:done', 'bl3', { truncated: true });
+  });
+
+  it.each([
+    ['gemini STOP', 'gemini', 'data: {"candidates":[{"content":{"parts":[{"text":"완결"}]},"finishReason":"STOP"}]}\n'],
+    ['openai stop', 'openai', 'data: {"choices":[{"delta":{"content":"완결"}}]}\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'],
+    ['claude end_turn', 'claude', 'data: {"type":"content_block_delta","delta":{"text":"완결"}}\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n'],
+  ] as const)('%s 정상 종료에는 메타가 없다', async (_label, provider, body) => {
+    stream(M.httpsRequest, body);
+    const win = makeWin();
+    await generate('bl4', { text: 'x', type: 'full', provider, model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never);
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:done', 'bl4');
   });
 });
 

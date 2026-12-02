@@ -444,6 +444,18 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
       expect(titles(t)).toEqual(['Real section']);
       expect(t[0]!.children).toEqual([]);
     });
+
+    // QA36: 앱이 요약 끝에 빈 줄 하나를 두고 붙이는 표식(use-summarize)은 줄마다 이어진다 — 첫 표식이 짧고 다음 표식이
+    // 60자를 넘으면 "긴 문단의 머리" 로 읽혀 구획이 됐다. 대괄호로 시작해 대괄호로 끝나는 줄은 구획이 아니다.
+    it.each([
+      ['출력 한도 + 컨텍스트 초과(한)', ['[... 이하 생략 — AI 출력 한도에 도달해 요약이 여기서 잘렸습니다]', '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 요약입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]']],
+      ['범위 + 컨텍스트 초과(한)', ['[알림 — 이 요약은 2-4 페이지만 대상으로 합니다]', '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 요약입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]']],
+      ['범위 + 컨텍스트 초과(영)', ['[Note — this summary covers only pages 2-4]', '[Note — the input exceeded what the model can hold at once, so part of it was dropped while this summary was written. Earlier content or citations may be missing]']],
+    ])('앱이 붙이는 표식: %s', (_name, markers) => {
+      const t = parseSummaryToTree(md('Key concepts:', '*   Active member: A member who borrowed a title[p.2].', '', ...markers));
+      expect(titles(t)).toEqual(['Key concepts']);
+      expect(titles(t[0]!.children)).toEqual(['Active member']);
+    });
   });
 
   describe('라벨이 아닌 항목', () => {
@@ -459,6 +471,51 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
       const t = parseSummaryToTree(md('Main content:', item));
       expect(titles(t)).toEqual(['Main content']);
       expect(t[0]!.children).toEqual([]);
+    });
+
+    // QA36: 쌍점이 인라인 코드 안에 있으면 라벨의 끝이 아니다 — 종전에는 `` `timeout `` 처럼 백틱 하나가 남은 제목이 됐다.
+    it('쌍점이 인라인 코드 안에만 있는 항목', () => {
+      const t = parseSummaryToTree(md(
+        'Main content:',
+        '*   `timeout: 30s` is the default for every call[p.1].',
+        '*   `retries: 2` applies to idempotent calls[p.2].',
+      ));
+      expect(titles(t)).toEqual(['Main content']);
+      expect(t[0]!.children).toEqual([]);
+    });
+
+    it('인라인 코드 뒤의 쌍점은 라벨의 끝이다', () => {
+      const t = parseSummaryToTree(md('Main content:', '*   `timeout: 30s`: The default for every call[p.1].', '*   `retries`: Two for idempotent calls[p.2].'));
+      expect(titles(t[0]!.children)).toEqual(['timeout: 30s', 'retries']);
+    });
+
+    // QA36: 묻고 답하기 꼴(`Q: …` · `A: …`)의 글자 하나는 주제가 아니다. 한글 · 한자 한 글자 용어(`열` · `일`)는 주제다.
+    it('라틴 글자 하나뿐인 앞부분(Q · A)', () => {
+      const t = parseSummaryToTree(md('FAQ:', '*   Q: How long can I borrow an e-book?', '*   A: For 21 days[p.5].'));
+      expect(titles(t)).toEqual(['FAQ']);
+      expect(t[0]!.children).toEqual([]);
+    });
+
+    it('한 글자 용어는 라벨이다 — 라틴 글자 하나만 뺀다', () => {
+      const t = parseSummaryToTree(md('용어:', '- 열: 온도 차이로 이동하는 에너지[p.1].', '- 일: 힘이 물체를 옮긴 양[p.2].'));
+      expect(titles(t[0]!.children)).toEqual(['열', '일']);
+    });
+
+    // QA36: `*   ` 목록 안에 4칸 들여 쓴 코드 펜스는 펜스다 — 종전에는 펜스로 보지 않아 YAML 의 `- name: Checkout` 이 라벨이 됐다.
+    it('목록 안에 들여 쓴 코드 펜스 속의 항목', () => {
+      const t = parseSummaryToTree(md(
+        'Main content:',
+        '*   Workflow setup:',
+        '    ```yaml',
+        '    - name: Checkout',
+        '      uses: actions/checkout@v4',
+        '    - name: Build',
+        '      run: npm ci',
+        '    ```',
+        '*   Rate limits: 120 requests per minute [p.3].',
+      ));
+      expect(titles(t[0]!.children)).toEqual(['Workflow setup', 'Rate limits']);
+      expect(t[0]!.children[0]!.children).toEqual([]);
     });
 
     // 평문 항목들 사이에 쌍점이 든 문장이 하나 끼어 있으면 그것은 주제가 아니라 문장이다(표본: "Growth was attributed to three factors: …").
@@ -539,6 +596,55 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
       expect(titles(t[1]!.children)).toEqual(['Overview', 'Rate limits']);
     });
 
+    // QA36: 굵은 라벨 요약의 머리말 줄이 유일한 루트가 됐다(v1.13.1 은 라벨들이 루트였다). 대화체 제거를 통과하는 머리말들이다.
+    it.each([
+      '다음은 문서의 핵심 내용입니다:',
+      '다음은 주요 내용입니다:',
+      '이 문서의 주요 내용은 다음과 같습니다:',
+      'Here is a summary of the key points from the document:',
+      'Here are the key points:',
+    ])('굵은 라벨 목록 바로 위의 첫 줄은 머리말이다 — 구획으로 읽지 않는다: %s', (preamble) => {
+      const t = parseSummaryToTree(md(preamble, '', '- **속도 제한**: 분당 120개[p.2].', '- **인증**: 키가 필요하다[p.1].'));
+      expect(titles(t)).toEqual(['속도 제한', '인증']);
+      expect(t.map((n) => n.page)).toEqual([2, 1]);
+    });
+
+    it('요약 끝에 앱의 표식이 붙어도 머리말이다 — 표식은 구획을 세지 않는다', () => {
+      const t = parseSummaryToTree(md(
+        '다음은 문서의 핵심 내용입니다:', '', '- **속도 제한**: 분당 120개[p.2].', '- **인증**: 키가 필요하다[p.1].', '',
+        '[알림 — 이 요약은 2-4 페이지만 대상으로 합니다]',
+        '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 요약입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]',
+      ));
+      expect(titles(t)).toEqual(['속도 제한', '인증']);
+    });
+
+    it('제목 헤딩 하나 아래의 머리말도 같다 — 첫 줄은 헤딩 뒤에서 센다', () => {
+      const t = parseSummaryToTree(md('## 문서 요약', '', 'Here are the key points:', '1.  **Overview**: JSON over HTTPS [p.1].', '2.  **Rate limits**: 120 requests per minute [p.3].'));
+      expect(titles(t)).toEqual(['문서 요약']);
+      expect(titles(t[0]!.children)).toEqual(['Overview', 'Rate limits']);
+    });
+
+    it('꾸밈 없는 구획이 둘 이상이면 첫 줄도 구획이다 — 굵은 라벨이 첫 구획 아래에 있어도', () => {
+      const t = parseSummaryToTree(md(
+        'Key concepts:', '1.  **API key**: Needed for every call [p.1].', '',
+        'Main content:', '1.  **Overview**: JSON over HTTPS [p.1].',
+      ));
+      expect(titles(t)).toEqual(['Key concepts', 'Main content']);
+      expect(titles(t[0]!.children)).toEqual(['API key']);
+    });
+
+    it('첫 줄이 아닌 꾸밈 없는 구획은 머리말이 아니다', () => {
+      const t = parseSummaryToTree(md('The API is versioned by date.', '', 'Key points:', '- **Rate limits**: 120 requests per minute [p.3].'));
+      expect(titles(t)).toEqual(['Key points']);
+      expect(titles(t[0]!.children)).toEqual(['Rate limits']);
+    });
+
+    it('라벨이 꾸밈 없으면 첫 줄도 구획이다 — 영어 꾸밈 없는 요약의 트리는 그대로', () => {
+      const t = parseSummaryToTree(md('Key concepts:', '*   Active member: A member who borrowed a title[p.2].'));
+      expect(titles(t)).toEqual(['Key concepts']);
+      expect(titles(t[0]!.children)).toEqual(['Active member']);
+    });
+
     // 긴 문서: 파트별 요약은 굵게 쓰고 통합 요약만 맨 글씨로 쓴 경우. 읽지 않는 앞쪽의 꾸밈이 뒤쪽을 막으면 안 된다.
     it('제목 하나 앞쪽(파트별 요약)의 굵은 글씨는 뒤쪽 판정에 끼지 않는다', () => {
       const t = parseSummaryToTree(md(
@@ -565,12 +671,55 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
     expect(titles(t[1]!.children)).toEqual(['Label']);
   });
 
+  // QA36: 긴 공백이 든 줄 하나가 이차 시간이었다 — 꼬리 다듬기(`/[\s:：]+$/`)가 공백 자리마다 공백을 끝까지 훑었다.
+  // v1.13.2 부터 모든 비목록 줄이 길이 검사보다 먼저 그것을 거쳐 8만 칸에 3.8초, 마인드맵을 보는 중이면 150ms 마다 재파싱이다.
   it('입력에 비례하는 시간에 끝난다', () => {
-    const big = Array.from({ length: 4000 }, (_, i) => (i % 5 === 0 ? `Section ${i}:` : `*   Label ${i}: ${'a'.repeat(60)}[p.${(i % 90) + 1}].`)).join('\n');
+    const big = Array.from({ length: 4000 }, (_, i) => (i % 5 === 0 ? `Section ${i}:` : `*   Label ${i}: ${'a'.repeat(60)}[p.${(i % 90) + 1}].`))
+      .concat(`Key concepts${' '.repeat(80000)}end`)
+      .join('\n');
     const t0 = performance.now();
     const t = parseSummaryToTree(big);
     expect(performance.now() - t0).toBeLessThan(1000);
     expect(t).toHaveLength(800);
     expect(t[0]!.children).toHaveLength(4);
+  });
+});
+
+// QA36: 꼬리를 정규식으로 다듬던 자리들이 긴 공백에서 이차(헤딩은 삼차) 시간이었다. 결과는 그대로여야 한다.
+describe('긴 공백이 든 한 줄 — 입력에 비례하는 시간에, 종전과 같은 트리로', () => {
+  const titles = (nodes: ReturnType<typeof parseSummaryToTree>): string[] => nodes.map((n) => n.title);
+
+  it.each([
+    ['꾸밈 없는 줄', `Key concepts${' '.repeat(80000)}end`, []],
+    ['공백과 탭이 번갈아 든 줄', `x${' \t'.repeat(50000)})`, []],
+    ['굵은 줄 안의 공백', `**Key${' '.repeat(80000)}concepts**`, ['Key concepts']],
+    ['굵은 라벨 안의 공백', `- **Key${' '.repeat(80000)}concepts**: body`, ['Key concepts']],
+    // 헤딩의 닫는 `#` 꼬리(`\s*#*\s*$`)는 공백 자리마다 두 번 되짚어 삼차였다 — 4천 칸에 9초.
+    ['헤딩 제목 안의 공백', `# a${' '.repeat(4000)}b`, ['a b']],
+    ['헤딩 끝의 긴 공백과 닫는 #', `# 제목${' '.repeat(80000)}##${' '.repeat(80000)}`, ['제목']],
+  ])('%s', (_name, line, expected) => {
+    const t0 = performance.now();
+    const t = parseSummaryToTree(line);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(titles(t)).toEqual(expected);
+  });
+
+  // 헤딩 판정을 정규식에서 앞뒤로 걷는 코드로 옮겼다 — 종전 정규식을 기준 삼아 짧은 줄을 전부 대 본다.
+  // 글자는 판정이 갈리는 종류 하나씩: 칸 공백(앞 들여쓰기는 이것만) · 탭(다른 공백) · `#` · 글자 · `\r`(공백이지만 `.` 이 받지 않는다).
+  it('헤딩 판정은 종전 정규식과 같다 — 7자 이하의 모든 줄', () => {
+    const OLD_ATX = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
+    const alphabet = [' ', '\t', '#', 'a', '\r'];
+    let lines = [''];
+    const mismatches: string[] = [];
+    for (let len = 0; len <= 7; len++) {
+      for (const line of lines) {
+        const m = OLD_ATX.exec(line);
+        const expected = m ? [{ level: m[1]!.length, title: m[2]!.replace(/\s+/g, ' ').trim() }] : [];
+        const actual = parseSummaryToTree(line).map((n) => ({ level: n.level, title: n.title }));
+        if (JSON.stringify(actual) !== JSON.stringify(expected) && mismatches.length < 5) mismatches.push(JSON.stringify(line));
+      }
+      if (len < 7) lines = lines.flatMap((l) => alphabet.map((c) => l + c));
+    }
+    expect(mismatches).toEqual([]);
   });
 });

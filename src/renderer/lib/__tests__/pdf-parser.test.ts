@@ -153,6 +153,29 @@ describe('PDF Parser - detectChapters via parsePdf (multi-chapter)', () => {
     expect(c1.text).toMatch(/제1장 시작/);
   });
 
+  // QA36(Medium): macOS 에서 만든 문서는 한글이 NFD(자모 분리)로 들어오는 일이 흔하다. 종전엔 그대로 실어
+  // 챕터 패턴(/^제?\d+[장절]/)이 '제' · '장' 을 못 알아봐 장 분할이 사라지고, 사용자가 입력한(NFC) 검색어가 본문과
+  // 맞지 않았다. 쪽 텍스트는 추출 직후 NFC 로 맞춘다 — 쪽 수 · 경계는 그대로다.
+  it('NFD(자모 분리) 한글 쪽 텍스트를 NFC 로 맞춰 싣고, 그 위에서 장을 찾는다', async () => {
+    const nfc = [
+      '제1장 서론 이 문서의 도입부 본문 텍스트입니다 충분히 길게 작성',
+      '본문 페이지 내용이 이어집니다 챕터 헤딩 아님',
+      '제2장 본론 두 번째 장의 시작 본문 텍스트입니다 충분히 길게',
+    ];
+    const nfd = nfc.map((s) => s.normalize('NFD'));
+    expect(nfd[0]).not.toBe(nfc[0]); // 전제: 입력이 실제로 NFD 다
+    (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({ promise: Promise.resolve(mockPdfWithPages(nfd)) });
+    const { parsePdf } = await import('../pdf-parser');
+    const doc = await parsePdf(new ArrayBuffer(10), 'm.pdf', '/m.pdf');
+    expect(doc.pageCount).toBe(3);
+    expect(doc.pageTexts).toEqual(nfc);
+    expect(doc.extractedText).toBe(nfc.join('\n\n'));
+    expect(doc.chapters.map((c) => [c.title, c.startPage, c.endPage])).toEqual([
+      [expect.stringMatching(/^제1장 서론/), 1, 2],
+      [expect.stringMatching(/^제2장 본론/), 3, 3],
+    ]);
+  });
+
   it('헤딩이 전혀 없으면 10페이지 단위 청크로 분할(fallback)', async () => {
     const pages = Array.from({ length: 12 }, (_, i) => `${i + 1}페이지 일반 본문 텍스트입니다 충분히 길게 작성된 내용`);
     (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({ promise: Promise.resolve(mockPdfWithPages(pages)) });
@@ -223,23 +246,26 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
     g.ImageData = FakeImageData;
 
     try {
-      const mockPage = {
+      // QA36: 그림 id 는 진짜 pdfjs 처럼 쪽마다 다르게(`img_p{쪽}_{n}`) 준다. 종전 흉내는 모든 쪽 · 모든 참조가
+      // 'img1' 하나였는데, 진짜 pdfjs 에서 같은 id 는 같은 그림이다 — 이제 추출기가 같은 objId 의 반복 참조를
+      // 다시 가져오지 않으므로, 그 흉내로는 "서로 다른 그림이 많다" 는 이 테스트의 전제가 성립하지 않는다.
+      const makePage = (pageNo: number) => ({
         getTextContent: vi.fn().mockResolvedValue({
           items: [{ str: '프로세스는 실행 중인 프로그램의 인스턴스이다. 운영체제는 프로세스를 관리한다.' }],
         }),
         getOperatorList: vi.fn().mockResolvedValue({
           fnArray: new Array(OPS_PER_PAGE).fill(85), // OPS.paintImageXObject
-          argsArray: new Array(OPS_PER_PAGE).fill(['img1']),
+          argsArray: Array.from({ length: OPS_PER_PAGE }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
         }),
         // 콜백 형태 — 실제 page.objs.get(id, cb) 호출 규약과 일치.
         objs: { get: vi.fn((_id: string, cb: (obj: unknown) => void) => cb(fakeImage)) },
         commonObjs: { get: vi.fn() },
         cleanup: vi.fn(),
-      };
+      });
 
       const mockPdf = {
         numPages: PAGES,
-        getPage: vi.fn().mockResolvedValue(mockPage),
+        getPage: vi.fn((n: number) => Promise.resolve(makePage(n))),
         destroy: vi.fn().mockResolvedValue(undefined),
       };
       (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({
@@ -293,21 +319,24 @@ describe('PDF Parser - MAX_TOTAL_IMAGES cap enforcement', () => {
     g.ImageData = FakeImageData;
 
     try {
-      const mockPage = {
+      // QA36: id 는 쪽마다 · 참조마다 다르게 준다 — 같은 objId 는 이제 가져오기 전에 걸러지므로(objId 중복 제거),
+      // 그것만으로는 이 테스트가 지키는 **바이트 시그니처** 중복 제거를 타지 않는다. 진짜 pdfjs 에서도 같은 로고가
+      // 앞쪽에서는 쪽마다 다른 id(img_p0_1 · img_p1_1 …)로 온다 — 시그니처가 그것을 접는다.
+      const makePage = (pageNo: number) => ({
         getTextContent: vi.fn().mockResolvedValue({
           items: [{ str: '프로세스는 실행 중인 프로그램의 인스턴스이다. 운영체제는 프로세스를 관리한다.' }],
         }),
         getOperatorList: vi.fn().mockResolvedValue({
           fnArray: new Array(OPS_PER_PAGE).fill(85),
-          argsArray: new Array(OPS_PER_PAGE).fill(['img1']),
+          argsArray: Array.from({ length: OPS_PER_PAGE }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
         }),
         objs: { get: vi.fn((_id: string, cb: (obj: unknown) => void) => cb(fakeImage)) },
         commonObjs: { get: vi.fn() },
         cleanup: vi.fn(),
-      };
+      });
       const mockPdf = {
         numPages: PAGES,
-        getPage: vi.fn().mockResolvedValue(mockPage),
+        getPage: vi.fn((n: number) => Promise.resolve(makePage(n))),
         destroy: vi.fn().mockResolvedValue(undefined),
       };
       (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({ promise: Promise.resolve(mockPdf) });

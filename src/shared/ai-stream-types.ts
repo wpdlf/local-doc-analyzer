@@ -24,4 +24,11 @@ export interface StreamDoneMeta {
    * 넘쳐 앞쪽 문맥이 밀려난 경우(끊지 않고 밀어내는 모델 — 응답의 토큰 수로 안다).
    */
   inputTruncated?: true;
+  /**
+   * 본문이 나온 **뒤에** 프로바이더가 안전 필터 · 인용(저작권) 거부 등으로 출력을 멈췄는가 (QA36).
+   * Gemini 의 SAFETY · RECITATION 등(STOP · MAX_TOKENS 가 아닌 종료), OpenAI `content_filter`,
+   * Claude `refusal`. 나온 본문은 보존하되 완성본이 아니다 — 출력 한도(`truncated`)와 원인이 달라
+   * 재시도해도 같은 자리에서 멈출 수 있다. 본문 전에 막힌 경우는 이 표식이 아니라 오류(`BLOCKED`)다.
+   */
+  blocked?: true;
 }

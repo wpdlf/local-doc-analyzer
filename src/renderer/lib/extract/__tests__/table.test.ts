@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { toGfmTable, placeGridCells, gridExtent, MAX_GRID_CELLS, MAX_GRID_CELLS_PER_AXIS } from '../table';
+import { toGfmTable, placeGridCells, gridExtent, MAX_GRID_CELLS, MAX_GRID_CELLS_PER_AXIS, MAX_DOC_GRID_CELLS } from '../table';
 
 describe('toGfmTable', () => {
   it('첫 행을 머리글로 삼아 GFM 표를 만든다', () => {
@@ -103,7 +103,8 @@ describe('placeGridCells — 좌표로 놓는 격자(HWPX: 가려진 칸이 XML 
   it(`칸 총수가 MAX_GRID_CELLS(${MAX_GRID_CELLS}) 를 넘으면 행을 줄이되 잘린 행은 평문으로 붙인다`, () => {
     const W = 100;
     const rowsFit = Math.floor(MAX_GRID_CELLS / W);
-    const cells = [c(0, 0, '첫'), c(rowsFit, 0, '넘친 행'), c(rowsFit, 1, '둘째 칸'), c(rowsFit + 1e6, 0, '먼 행')];
+    // 첫 셀이 격자를 병합으로 덮는다 — 셀 넷만 흩어져 있으면 아래 '성긴 표' 규칙이 격자를 먼저 줄인다(QA36).
+    const cells = [c(0, 0, '첫', rowsFit, W), c(rowsFit, 0, '넘친 행'), c(rowsFit, 1, '둘째 칸'), c(rowsFit + 1e6, 0, '먼 행')];
     const grid = placeGridCells(cells, rowsFit + 1e6 + 1, W);
     expect(grid.length * W).toBeLessThanOrEqual(MAX_GRID_CELLS + 2 * W);
     expect(grid[0]![0]).toBe('첫');
@@ -112,6 +113,40 @@ describe('placeGridCells — 좌표로 놓는 격자(HWPX: 가려진 칸이 XML 
 
   it('상한에 걸리지 않으면 덧붙이는 행이 없다', () => {
     expect(placeGridCells([c(0, 0, 'a')], 1, 1)).toEqual([['a']]);
+  });
+
+  // QA36(Important): 셀이 (0,0)·(780,255) 둘뿐인 표가 781×256 격자(칸 20만)가 됐다 — 표 450개짜리 4KB .hwp 가
+  // 13.7초 · 2.71억 자 · 힙 +981MB, HWPX 1.5KB 가 6,030만 자였다.
+  it('셀이 덮는 칸에 비해 격자가 지나치게 넓은 성긴 표는 격자를 줄이고 먼 셀은 평문 행으로 — 내용은 남는다', () => {
+    // 셀 둘이 덮는 칸은 2 — 격자는 작은 표 하한(최대 폭 4행)으로 줄고, 먼 셀은 평문 행이 된다.
+    const grid = placeGridCells([c(0, 0, 'a'), c(780, 255, 'b')], 781, 256);
+    expect(grid).toHaveLength(5);
+    expect(grid.map((r) => r[0])).toEqual(['a', '', '', '', 'b']);
+  });
+
+  it('작은 성긴 표(최대 폭 4행 이하)와 병합으로 빈틈없이 덮인 표는 격자를 그대로 둔다', () => {
+    expect(placeGridCells([c(0, 0, 'a'), c(7, 7, 'b')], 8, 8)).toHaveLength(8);
+    const merged = placeGridCells([c(0, 0, '머리', 1, 200), ...Array.from({ length: 999 }, (_, r) => c(r + 1, 0, `행${r}`, 1, 200))], 1000, 200);
+    expect(merged).toHaveLength(1000);
+    expect(merged[999]![0]).toBe('행998');
+  });
+
+  it('문서 예산을 주면 내놓은 칸 수(격자 + 넘친 행 × 폭)를 빼고, 넘으면 DOC_TOO_LARGE', () => {
+    const dense = Array.from({ length: 100 }, (_, i) => c(Math.floor(i / 10), i % 10, `${i}`));
+    const budget = { remaining: 150 };
+    expect(placeGridCells(dense, 10, 10, budget)).toHaveLength(10);
+    expect(budget.remaining).toBe(50);
+    let code = 'no-throw';
+    try { placeGridCells(dense, 10, 10, budget); } catch (e) { code = String((e as { code?: string }).code); }
+    expect(code).toBe('DOC_TOO_LARGE');
+    // 넘친 행도 센다 — 폭 256 의 평문 행 하나는 256칸이다(격자 4행 + 넘친 행 1)
+    const wide = { remaining: 10_000 };
+    placeGridCells([c(0, 0, 'a'), c(780, 255, 'b')], 781, 256, wide);
+    expect(10_000 - wide.remaining).toBe(5 * MAX_GRID_CELLS_PER_AXIS);
+  });
+
+  it(`문서 예산 기본값 MAX_DOC_GRID_CELLS(${MAX_DOC_GRID_CELLS}) 는 표마다 상한의 몇 배다`, () => {
+    expect(MAX_DOC_GRID_CELLS).toBeGreaterThanOrEqual(MAX_GRID_CELLS);
   });
 });
 
