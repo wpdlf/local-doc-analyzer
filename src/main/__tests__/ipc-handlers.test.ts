@@ -1079,6 +1079,18 @@ describe('Vision/OCR 에 쓸 Ollama 모델', () => {
     expect(r.error).toContain('llava');
   });
 
+  // QA36: 이 안내에 code 가 없어 visionErrorPayload 가 싣지 못했고, 렌더러(pdf-parser)는 code 없는 OCR 실패를
+  // 쪽마다 삼켜 gemma3 사용자의 스캔 PDF 가 "PDF 품질을 확인해주세요" 로 끝났다 — 실제 해결책은 모델 교체다.
+  // 렌더러는 이 code 로 안내를 고른다(errorKey 는 싣지 않는다 — 문구는 렌더러 쪽 매핑이 정한다).
+  it.each(CHANNELS)('%s: Vision 모델이 없으면 code VISION_MODEL_MISSING 을 싣는다', async (channel) => {
+    H.settings.load.mockResolvedValue({ provider: 'ollama', model: 'gemma3', ollamaBaseUrl: 'http://localhost:11434' });
+    H.ollama.listModels.mockResolvedValue(['gemma3:latest', 'nomic-embed-text:latest']);
+    const r = await invoke(channel, 'a'.repeat(200), 'rid-vm') as { success: boolean; error: string; code?: string; errorKey?: string };
+    expect(r).toMatchObject({ success: false, code: 'VISION_MODEL_MISSING' });
+    expect(r.errorKey).toBeUndefined();
+    expect(r.error).toContain('gemma4:e2b'); // 행동 가능한 원문은 그대로
+  });
+
   it('클라우드 프로바이더는 설정의 모델을 그대로 쓴다', async () => {
     H.settings.load.mockResolvedValue({ provider: 'claude', model: 'claude-sonnet-4-5', ollamaBaseUrl: 'http://localhost:11434' });
     H.ollama.listModels.mockClear();

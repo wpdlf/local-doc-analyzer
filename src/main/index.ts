@@ -1345,7 +1345,13 @@ export function registerIpcHandlers(): void {
     if (provider === 'ollama' && !isOllamaVisionModel(model)) {
       const picked = pickOllamaVisionModel(model, await ollamaManager.listModels());
       if (!picked) {
-        throw new Error(`${errorPrefix} Vision 모델이 필요합니다. 설정에서 모델을 gemma4:e2b 로 바꾸거나 llava 모델을 설치해주세요.`);
+        // QA36: code 가 없으면 visionErrorPayload 가 실을 것이 없고, 렌더러(pdf-parser)는 code 없는 OCR 실패를
+        // 쪽마다 삼킨다 — gemma3 사용자의 스캔 PDF 가 "PDF 품질을 확인해주세요" 로 끝났다(해결책은 모델 교체인데).
+        // 렌더러가 이 code 로 안내를 고른다. errorKey 는 싣지 않는다(문구는 렌더러 쪽 매핑의 몫).
+        throw Object.assign(
+          new Error(`${errorPrefix} Vision 모델이 필요합니다. 설정에서 모델을 gemma4:e2b 로 바꾸거나 llava 모델을 설치해주세요.`),
+          { code: 'VISION_MODEL_MISSING' },
+        );
       }
       model = picked;
     }

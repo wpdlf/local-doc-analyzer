@@ -252,6 +252,18 @@ describe('on* 리스너 — 등록 / 포워딩 / 구독 해제', () => {
     expect(cb).toHaveBeenCalledWith('req10', { truncated: true });
   });
 
+  // QA36: main 이 새 표식(blocked — 본문 뒤 안전 필터 · 거부)을 실어도 브리지는 메타를 **통째로** 넘긴다.
+  // 필드를 골라 옮기는 식으로 바뀌면 inputTruncated 가 묻혔던 것(QA33 H5)과 같은 일이 난다.
+  it('ai.onDone: 메타를 고르지 않고 통째로 넘긴다 (blocked 포함)', () => {
+    const a = getApi();
+    const cb = vi.fn();
+    a.ai.onDone(cb);
+    const handler = handlerFor('ai:done');
+    const meta = { truncated: true, inputTruncated: true, blocked: true };
+    handler(FAKE_EVENT, 'req11', meta);
+    expect(cb).toHaveBeenCalledWith('req11', meta);
+  });
+
   it('onSetupProgress: progressEvent 객체 포워딩 + unsubscribe', () => {
     const a = getApi();
     const cb = vi.fn();

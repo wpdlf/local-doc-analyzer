@@ -101,6 +101,18 @@ describe('토큰 비용의 정수 단위', () => {
     expect(estimateTokens(text)).toBe(tokens);
   });
 
+  // QA36: 조합형 자모 세 범위의 양 끝과 바로 바깥. 글자는 코드포인트로 만든다(자모 원시 문자는 편집기에서
+  // 보이지 않거나 앞 글자와 합쳐져, 표가 무엇을 지키는지 읽을 수 없다).
+  it.each([
+    ['한글 자모 첫 글자 U+1100', 52, 0x1100], ['한글 자모 끝 U+11FF', 52, 0x11FF],
+    ['확장 자모 A 첫 글자 U+A960', 52, 0xA960], ['확장 자모 A 끝 U+A97F', 52, 0xA97F],
+    ['확장 자모 B 첫 글자 U+D7B0', 52, 0xD7B0], ['확장 자모 B 끝 U+D7FF', 52, 0xD7FF],
+    ['완성형 범위 끝 U+D7AF — 그대로', 16, 0xD7AF], ['호환 자모 U+3131 — 그대로', 16, 0x3131],
+    ['확장 자모 A 바로 뒤 U+A980 — 기호 그대로', 20, 0xA980], ['한글 자모 바로 앞 U+10FF — 소리글자 그대로', 8, 0x10FF],
+  ])('%s → %i 단위', (_name, units, code) => {
+    expect(charTokenCostUnits(code)).toBe(units);
+  });
+
   it('MAX_CHAR_TOKEN_COST 는 실제로 가장 비싼 글자의 비용이다', () => {
     let max = 0;
     for (let code = 0; code <= 0xFFFF; code++) max = Math.max(max, charTokenCostUnits(code));
@@ -177,6 +189,34 @@ describe('estimateTokens — 실제 토크나이저 실측과의 대조', () => 
       const least = Math.min(...MEASURED_TOKENS[name]!);
       expect(estimateTokens(sample(name)), name).toBeLessThanOrEqual(least * 1.5);
     }
+  });
+
+  /**
+   * QA36: 자소가 분리된(NFD) 한국어와 옛한글 — 조합형 자모만으로 된 글.
+   * 실측 2026-12-02(Ollama localhost, 위와 같은 방법 · 같은 표본). 열: gemma4:e2b · llama3.2 · exaone3.5 · qwen3.5:4b
+   *
+   * 자모를 한글 음절과 같은 0.8 로 세던 때는 NFD 표본(3,037자)이 2,216 × 1.15 = 2,549 로 잡혀 **네 모델 모두**
+   * 밑돌았다 — 기본 모델 gemma4:e2b 3,071, 바이트 단위 토크나이저(llama3.2 · qwen3.5)는 7,970(자모 하나에
+   * 약 3토큰). 같은 내용의 NFC(1,500자)는 gemma4:e2b 에서 약 800토큰이다 — 정규화가 근본 해법이고(렌더러 추출
+   * 단계), 이 비용은 그 전에 창이 모자라 조용히 잘리는 것을 막는 안전망이다.
+   */
+  const MEASURED_JAMO_TOKENS: Record<string, readonly [number, number, number, number]> = {
+    ko_nfd: [3071, 7970, 4234, 7970],
+    old_hangul: [2544, 4174, 3195, 4239],
+  };
+
+  it.each(Object.keys(MEASURED_JAMO_TOKENS))('%s — 안전계수까지 곱하면 네 토크나이저의 실측을 밑돌지 않는다', (name) => {
+    const worstJamo = Math.max(...MEASURED_JAMO_TOKENS[name]!);
+    const budgeted = estimateTokens(sample(name)) * SAFETY_FACTOR;
+    expect(budgeted, `${name}: 추정 ${estimateTokens(sample(name))} × ${SAFETY_FACTOR} < 실측 ${worstJamo}`)
+      .toBeGreaterThanOrEqual(worstJamo);
+  });
+
+  it('NFD 로 풀린 한국어도 원래의 NFC 한국어 산문 추정은 바꾸지 않는다', () => {
+    // 자모 비용은 자모에만 붙는다 — 완성형 음절로 된 보통 문서의 추정(=청크 크기 · 창)은 그대로다.
+    const nfc = sample('ko_nfd').normalize('NFC');
+    expect(nfc).toBe(sample('ko_prose').slice(0, 1500));
+    expect(estimateTokens(sample('ko_prose'))).toBe(1971);
   });
 
   it('키릴 같은 다른 문자 체계를 기호처럼 글자당 토큰 하나로 세지 않는다', () => {
