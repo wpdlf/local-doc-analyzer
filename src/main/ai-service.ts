@@ -665,6 +665,8 @@ async function generateClaude(
     // 하지 않아 4096 토큰에 잘린 요약이 "완료" 로 커밋됐다(한국어는 토큰당 ~1.5자라 4096토큰
     // ≈ 6,000자로 장문 full 요약에서 실제로 도달한다).
     detectTruncation: (parsed) => parsed.type === 'message_delta' && parsed.delta?.stop_reason === 'max_tokens',
+    // QA36: 스트리밍 분류기가 생성 도중 개입하면 같은 자리에 stop_reason 'refusal' 이 온다 — 그 앞의 본문은 미완이다.
+    detectBlocked: (parsed) => parsed.type === 'message_delta' && parsed.delta?.stop_reason === 'refusal',
     mapHttpError: (status, detail) => mapCloudHttpError('Claude', status, detail),
   }, win);
 }
@@ -703,6 +705,8 @@ async function generateOpenAi(
     checkAuthError: (statusCode) => statusCode === 401,
     // QA30(A-F5): OpenAI 의 잘림 신호는 finish_reason:'length'.
     detectTruncation: (parsed) => parsed.choices?.[0]?.finish_reason === 'length',
+    // QA36: 콘텐츠 필터가 생성 도중 멈추면 finish_reason 'content_filter' — 그 앞의 본문은 미완이다.
+    detectBlocked: (parsed) => parsed.choices?.[0]?.finish_reason === 'content_filter',
     mapHttpError: (status, detail) => mapCloudHttpError('OpenAI', status, detail),
   }, win);
 }
@@ -760,6 +764,13 @@ async function generateGemini(
     // (토큰이 나왔으면 과차단 방지를 위해 정상 완료 — net.test.ts 가 그 의도를 고정),
     // MAX_TOKENS 로 잘린 사실은 여기서 따로 추적해 ai:done 페이로드로 표식만 남긴다.
     detectTruncation: (parsed) => parsed.candidates?.[0]?.finishReason === 'MAX_TOKENS',
+    // QA36: STOP(정상) · MAX_TOKENS(위 절단 표식) 가 아닌 종료는 전부 "출력이 끝까지 가지 못했다" 다 —
+    // SAFETY · RECITATION · BLOCKLIST · PROHIBITED_CONTENT · SPII · LANGUAGE · OTHER 등(API 의 FinishReason 정의).
+    // 종전엔 본문 뒤에 오면 차단 사유(detectBlockReason)가 0토큰 분기에서만 소비돼 완성본으로 저장됐다.
+    detectBlocked: (parsed) => {
+      const fr = parsed.candidates?.[0]?.finishReason;
+      return !!fr && fr !== 'STOP' && fr !== 'MAX_TOKENS' && fr !== 'FINISH_REASON_UNSPECIFIED';
+    },
     mapHttpError: (status, detail) => {
       if (status === 400 && /api key/i.test(detail)) {
         return Object.assign(new Error('API 키가 유효하지 않습니다.'), { code: 'API_KEY_INVALID', errorKey: 'apiKeyInvalid' });
@@ -843,6 +854,13 @@ interface StreamConfig {
    * 추적조차 없어, 잘린 요약이 4프로바이더 모두 "완료" 로 커밋됐다.
    */
   detectTruncation?: (parsed: StreamChunk) => boolean;
+  /**
+   * QA36: 프로바이더가 안전 필터 · 인용(저작권) 거부 등으로 출력을 **멈췄는가** — 출력 한도가 아닌 사유.
+   * `detectTruncation` 과 같은 성격의 **표식**이다: 본문이 나온 뒤에 오면 ai:done 메타(`blocked`)로 알리고,
+   * 본문 전에 오면 종전대로 0토큰 판정(BLOCKED/EMPTY_RESPONSE 오류)이 처리한다. 종전엔 본문 뒤의 차단이
+   * 메타 없는 ai:done 이 되어 문장 중간에서 끊긴 요약이 완성본으로 저장됐다.
+   */
+  detectBlocked?: (parsed: StreamChunk) => boolean;
   /**
    * R43 I-1: 4xx 응답 바디 기반 provider 별 에러 매핑 (예: Gemini 400 'API key not valid'
    * → API_KEY_INVALID, 429 → rate limit 안내).
@@ -1043,6 +1061,8 @@ function streamRequest(
         let truncated = false;
         // 생성 도중 컨텍스트 창이 넘쳐 앞쪽 문맥이 밀려났다는 표식(위와 같은 성격).
         let contextOverflowed = false;
+        // QA36: 본문 뒤에 안전 필터 · 거부로 멈췄다는 표식(위와 같은 성격).
+        let stoppedByFilter = false;
 
         const createIdleTimeout = () => setTimeout(() => {
           if (!streamAborted) {
@@ -1091,6 +1111,7 @@ function streamRequest(
           }
           if (config.detectTruncation?.(parsed)) truncated = true;
           if (config.detectContextOverflow?.(parsed)) contextOverflowed = true;
+          if (config.detectBlocked?.(parsed)) stoppedByFilter = true;
         };
 
         res.on('data', (chunk: Buffer) => {
@@ -1201,11 +1222,13 @@ function streamRequest(
           // QA32(A-5): 입력 절단도 같은 자리에서 표면화한다. 두 갈래다 — 요청 시점에 이미 창을
           // 넘은 프롬프트(config.inputOverflow)와, 생성 도중 창이 넘쳐 앞쪽이 밀려난 경우
           // (contextOverflowed — 응답의 토큰 수로만 알 수 있다).
+          // QA36: 본문이 나온 뒤 안전 필터 · 거부로 멈춘 것도 같은 자리에서 표식으로 알린다(나온 본문은 보존).
           const inputTruncated = config.inputOverflow === true || contextOverflowed;
-          if (truncated || inputTruncated) {
+          if (truncated || inputTruncated || stoppedByFilter) {
             const meta: StreamDoneMeta = {
               ...(truncated ? { truncated: true } as const : {}),
               ...(inputTruncated ? { inputTruncated: true } as const : {}),
+              ...(stoppedByFilter ? { blocked: true } as const : {}),
             };
             safeSend('ai:done', requestId, meta);
           } else {

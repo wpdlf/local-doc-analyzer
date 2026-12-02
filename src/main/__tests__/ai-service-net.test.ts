@@ -1326,6 +1326,57 @@ describe('QA30 A-F5: 잘림 표식이 ai:done 에 실린다', () => {
   });
 });
 
+/**
+ * QA36: 본문이 나온 **뒤에** 안전 필터 · 인용(저작권) 거부로 멈춘 클라우드 스트림이 완성본으로 저장되던 것.
+ *
+ * 차단 판정(detectBlockReason)은 토큰이 0개일 때만 소비되고(과차단 방지 — 위 MAX_TOKENS 테스트가 고정),
+ * 절단 판정은 MAX_TOKENS/length 만 봤다. 그래서 Gemini RECITATION · SAFETY, OpenAI content_filter,
+ * Claude refusal 이 본문 뒤에 오면 **메타 없는 ai:done** — 렌더러는 문장 중간에서 끊긴 요약을 완성본으로 커밋했다.
+ * 거부로 바꾸지 않고(나온 본문은 보존) 절단과 같은 자리의 표식 `blocked` 로 알린다.
+ */
+describe('QA36: 본문 뒤에 차단된 스트림은 ai:done 에 blocked 표식을 싣는다', () => {
+  it.each([
+    ['gemini RECITATION', 'gemini', 'data: {"candidates":[{"content":{"parts":[{"text":"앞부분 요약"}]}}]}\ndata: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"RECITATION"}]}\n'],
+    ['gemini SAFETY', 'gemini', 'data: {"candidates":[{"content":{"parts":[{"text":"앞부분 요약"}]}}]}\ndata: {"candidates":[{"finishReason":"SAFETY","safetyRatings":[]}]}\n'],
+    ['openai content_filter', 'openai', 'data: {"choices":[{"delta":{"content":"앞부분 요약"}}]}\ndata: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\ndata: [DONE]\n'],
+    ['claude refusal', 'claude', 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"앞부분 요약"}}\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null}}\ndata: {"type":"message_stop"}\n'],
+  ] as const)('%s → 본문은 보존하고 ai:done 에 { blocked: true }', async (_label, provider, body) => {
+    stream(M.httpsRequest, body);
+    const win = makeWin();
+    await generate('bl1', { text: 'x', type: 'full', provider, model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never);
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:token', 'bl1', '앞부분 요약');
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:done', 'bl1', { blocked: true });
+    expect(__activeRequestCount()).toBe(0);
+  });
+
+  it('본문 전에 막힌 경우는 종전 오류 경로 그대로 (gemini SAFETY, 0토큰 → BLOCKED reject)', async () => {
+    stream(M.httpsRequest, 'data: {"candidates":[{"finishReason":"SAFETY"}]}\n');
+    const win = makeWin();
+    await expect(
+      generate('bl2', { text: 'x', type: 'full', provider: 'gemini', model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never),
+    ).rejects.toMatchObject({ code: 'BLOCKED', errorParams: { reason: 'SAFETY' } });
+    expect(win.webContents.send.mock.calls.some((c) => c[0] === 'ai:done')).toBe(false);
+  });
+
+  it('출력 한도(MAX_TOKENS)는 차단이 아니다 — truncated 만', async () => {
+    stream(M.httpsRequest, 'data: {"candidates":[{"content":{"parts":[{"text":"부분"}]}}]}\ndata: {"candidates":[{"finishReason":"MAX_TOKENS"}]}\n');
+    const win = makeWin();
+    await generate('bl3', { text: 'x', type: 'full', provider: 'gemini', model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never);
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:done', 'bl3', { truncated: true });
+  });
+
+  it.each([
+    ['gemini STOP', 'gemini', 'data: {"candidates":[{"content":{"parts":[{"text":"완결"}]},"finishReason":"STOP"}]}\n'],
+    ['openai stop', 'openai', 'data: {"choices":[{"delta":{"content":"완결"}}]}\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'],
+    ['claude end_turn', 'claude', 'data: {"type":"content_block_delta","delta":{"text":"완결"}}\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n'],
+  ] as const)('%s 정상 종료에는 메타가 없다', async (_label, provider, body) => {
+    stream(M.httpsRequest, body);
+    const win = makeWin();
+    await generate('bl4', { text: 'x', type: 'full', provider, model: 'm', ollamaBaseUrl: 'http://localhost:11434' }, 'key', win as never);
+    expect(win.webContents.send).toHaveBeenCalledWith('ai:done', 'bl4');
+  });
+});
+
 // QA30(A-F6): switch 에 exhaustive default 가 없어, 프로바이더 분기를 빠뜨리면 undefined 를
 // 돌려주고 요약이 "성공" 으로 끝났다.
 describe('QA30 A-F6: provider switch exhaustive 가드', () => {
