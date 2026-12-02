@@ -672,7 +672,9 @@ async function ocrFallback(
   // 결과가 같고, '' 로 삼키면 최종 안내가 "OCR로도 텍스트를 추출할 수 없습니다. PDF 품질을
   // 확인해주세요" 가 된다 — 실제 해결책은 `ollama pull <model>` 인데 사용자를 PDF 쪽으로
   // 보낸다(스모크에서 실제로 이 안내를 받고 원인을 찾지 못했다).
-  const OCR_FATAL_CODES = new Set(['ABORTED', 'API_KEY_INVALID', 'OLLAMA_MODEL_NOT_FOUND', 'OLLAMA_OOM']);
+  // QA36: VISION_MODEL_MISSING(선택 모델이 이미지를 못 읽고 설치된 Vision 모델도 없음)도 같은 부류다 — 9쪽을 태운
+  // 뒤 "PDF 품질을 확인해주세요" 가 떴다. main 은 code 만 싣는다(errorKey 없음) → 아래에서 렌더러 문구로 번역한다.
+  const OCR_FATAL_CODES = new Set(['ABORTED', 'API_KEY_INVALID', 'OLLAMA_MODEL_NOT_FOUND', 'OLLAMA_OOM', 'VISION_MODEL_MISSING']);
 
   // QA29(C-1): **무진전 회로차단기.** per-page catch 와 배치 catch 가 ABORTED 외 모든 실패를
   // '' 로 삼켜서, 루프는 실패를 한 번도 세지 않고 언제나 pageCount 까지 완주했다. Ollama 가
@@ -722,6 +724,10 @@ async function ocrFallback(
             // 남은 페이지를 계속 태울 이유도 없으므로 즉시 상위로 올린다.
             if (!result.success && result.code === 'API_KEY_INVALID') {
               throw Object.assign(new Error(t('uploader.ocrAuthFail')), { code: 'API_KEY_INVALID' });
+            }
+            // QA36: main 의 원문(한국어 고정)이 아니라 UI 언어의 안내로 — main 은 이 코드에 errorKey 를 싣지 않는다.
+            if (!result.success && result.code === 'VISION_MODEL_MISSING') {
+              throw Object.assign(new Error(t('uploader.ocrVisionModelMissing')), { code: 'VISION_MODEL_MISSING' });
             }
             // 환경 문제(모델 미설치·메모리 부족)는 main 이 붙인 errorKey 를 그대로 번역해
             // 올린다 — 어떤 모델을 받아야 하는지가 메시지에 들어 있어야 사용자가 움직일 수 있다.

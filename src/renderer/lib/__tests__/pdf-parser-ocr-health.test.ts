@@ -57,6 +57,7 @@ import {
   OCR_BLANK_PAGE_RATIO_LIMIT,
 } from '../pdf-parser';
 import { useAppStore } from '../store';
+import { t } from '../i18n';
 import { DEFAULT_SETTINGS } from '../../types';
 
 // 텍스트 레이어가 사실상 비어 있어야 OCR fallback 으로 진입한다.
@@ -259,6 +260,35 @@ describe('parsePdf OCR 배선 — 회로차단기와 실패 판정', () => {
     expect(err?.message).not.toContain('PDF 품질');
     // 모든 페이지에 똑같이 재현될 조건이므로 남은 페이지를 태우지 않는다.
     expect(P.ocrPage).toHaveBeenCalledTimes(3);
+  });
+
+  // QA36: 선택한 Ollama 모델이 이미지를 못 읽고(gemma3 등) 설치된 Vision 모델도 없으면 main 이 OCR 을 시작조차
+  // 못 한다 — 모든 쪽에서 똑같이 재현된다. 종전에는 그 오류에 code 가 없어 per-page catch 가 '' 로 삼켰고,
+  // 9쪽을 태운 뒤 "PDF 품질을 확인해주세요" 가 떴다(해결책은 모델을 바꾸는 것인데 PDF 탓을 했다).
+  // main 은 code 'VISION_MODEL_MISSING' 만 싣는다(errorKey 없음) — 안내 문구는 렌더러 i18n 이 맡는다.
+  it('VISION_MODEL_MISSING 은 즉시 멈추고 "Vision 모델이 필요하다" 안내로 올라온다', async () => {
+    mockPdf(9);
+    P.ocrPage.mockResolvedValue({
+      success: false, code: 'VISION_MODEL_MISSING',
+      error: 'OCR 실패: Vision 모델이 필요합니다. 설정에서 모델을 gemma4:e2b 로 바꾸거나 llava 모델을 설치해주세요.',
+    });
+    const err = await parsePdf(pdfBuf(), 'scan.pdf', '/d/scan.pdf', { enableOcrFallback: true })
+      .then(() => null, (e: unknown) => e as Error & { code?: string });
+    expect(err?.code).toBe('VISION_MODEL_MISSING');
+    expect(err?.message).toBe(t('uploader.ocrVisionModelMissing'));
+    expect(err?.message).toContain('gemma4:e2b');
+    expect(err?.message).not.toContain('PDF 품질');
+    expect(P.ocrPage).toHaveBeenCalledTimes(3);
+  });
+
+  it('VISION_MODEL_MISSING 안내는 UI 언어를 따른다 — main 의 한국어 원문을 그대로 쓰지 않는다', async () => {
+    useAppStore.setState({ settings: { ...useAppStore.getState().settings, uiLanguage: 'en' } });
+    mockPdf(3);
+    P.ocrPage.mockResolvedValue({ success: false, code: 'VISION_MODEL_MISSING', error: 'OCR 실패: Vision 모델이 필요합니다.' });
+    const err = await parsePdf(pdfBuf(), 'scan.pdf', '/d/scan.pdf', { enableOcrFallback: true })
+      .then(() => null, (e: unknown) => e as Error & { code?: string });
+    expect(err?.message).toMatch(/Vision model/);
+    expect(err?.message).toContain('llava');
   });
 
   it('OLLAMA_OOM 도 같은 계약 — 메모리 사유가 그대로 올라온다', async () => {
