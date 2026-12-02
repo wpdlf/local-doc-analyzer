@@ -875,6 +875,15 @@ describe('여러 쪽 인용 — 리뷰가 찾은 결함', () => {
       expect(expandMultiPageCitations('[Chap.2 p.3, 5]')).toBe('[Chap.2 p.3][Chap.2 p.5]');
     });
 
+    // QA36(변이 탐침): 문서명과 쪽 표기 사이의 공백 요구를 지워도 통과했다. 지우면 낱말 끝의 `p.N` 을 쪽 표기로 읽어
+    // `[Chap.5, 6]` 이 문서 "Cha" 의 5 · 6쪽, `[Step.1-3]` 이 문서 "Ste" 의 인용 둘이 된다.
+    it('낱말 끝의 `p.N`(Chap.5 · Step.1 · Group.2)은 쪽 표기가 아니다 — 문서명과는 공백으로 떨어져 있어야 한다', () => {
+      for (const s of ['자세한 내용은 [Chap.5, 6] 참고', 'see [Step.1-3]', '[Group.2, 3]', '[Chap.5 및 6]']) {
+        expect(expandMultiPageCitations(s), s).toBe(s);
+        expect(parseCitations(s).filter((c) => c.type === 'citation'), s).toEqual([]);
+      }
+    });
+
     it('문서명 자리가 범위 구분자로 끝나면 문서명이 아니다 (범위 표기의 일부다)', () => {
       for (const s of ['[3 - p.5, 7]', '[보고서 - p.3, 5]', '[12 ~ p.15, 20]', '[A \u2013 p.3-5]']) {
         expect(expandMultiPageCitations(s), s).toBe(s);
