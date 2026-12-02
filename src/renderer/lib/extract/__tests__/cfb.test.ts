@@ -9,6 +9,35 @@ const codeOf = (fn: () => unknown): string => {
 };
 const poke32 = (bytes: Uint8Array, off: number, v: number) => new DataView(bytes.buffer, bytes.byteOffset).setUint32(off, v >>> 0, true);
 
+/**
+ * fn 이 도는 동안 길이 인자로 만든 Uint8Array · Uint32Array 의 최대 바이트 수와 실패 코드(QA36). 크기 필드를 믿고
+ * 버퍼부터 잡는지 본다 — 그 검사가 빠져도 뒤의 체인 검사가 DOC_CORRUPT 를 내므로 코드만으로는 가려지지 않는다.
+ * 64MB 를 넘는 요청은 실제로 잡지 않고 던진다(검사가 빠진 코드가 GB 단위를 할당하지 않게).
+ */
+function allocationsDuring(fn: () => unknown): { code: string; maxBytes: number } {
+  const saved = { Uint8Array: globalThis.Uint8Array, Uint32Array: globalThis.Uint32Array };
+  let maxBytes = 0;
+  const watch = <C extends Uint8ArrayConstructor | Uint32ArrayConstructor>(Ctor: C): C => new Proxy(Ctor, {
+    construct(target, args, newTarget) {
+      if (typeof args[0] === 'number') {
+        const bytes = args[0] * target.BYTES_PER_ELEMENT;
+        maxBytes = Math.max(maxBytes, bytes);
+        if (bytes > 64 * 2 ** 20) throw new Error(`typed array of ${bytes} bytes`);
+      }
+      return Reflect.construct(target, args, newTarget) as object;
+    },
+  });
+  globalThis.Uint8Array = watch(saved.Uint8Array);
+  globalThis.Uint32Array = watch(saved.Uint32Array);
+  try {
+    const code = codeOf(fn);
+    return { code, maxBytes };
+  } finally {
+    globalThis.Uint8Array = saved.Uint8Array;
+    globalThis.Uint32Array = saved.Uint32Array;
+  }
+}
+
 describe('openCfb — 정상 경로', () => {
   it('일반 섹터 스트림 · 미니 스트림 · 중첩 저장소 경로를 그대로 읽는다', () => {
     const big = fill(5000, 1);
@@ -138,7 +167,54 @@ describe('openCfb — 손상 · 공격 입력', () => {
   it('스트림 크기가 파일보다 크면 버퍼를 잡기 전에 DOC_CORRUPT', () => {
     const layout = buildCfb({ big: fill(5000, 1) });
     poke32(layout.bytes, layout.entryOffset('big') + 120, 0x7fffffff);
-    expect(codeOf(() => openCfb(toArrayBuffer(layout.bytes)).bytes('big'))).toBe('DOC_CORRUPT');
+    // 코드만 보면 체인 검사(takeChain)도 DOC_CORRUPT 를 낸다 — "버퍼를 잡기 전에" 는 할당 크기로 본다(QA36).
+    const r = allocationsDuring(() => openCfb(toArrayBuffer(layout.bytes)).bytes('big'));
+    expect(r.code).toBe('DOC_CORRUPT');
+    expect(r.maxBytes).toBeLessThanOrEqual(layout.bytes.length);
+  });
+
+  it('미니 스트림(루트 항목) 크기가 파일보다 크면 버퍼를 잡기 전에 DOC_CORRUPT (QA36)', () => {
+    const layout = buildCfb({ small: fill(200, 1) });
+    poke32(layout.bytes, layout.entryOffset('') + 120, 0x7fffffff);
+    const r = allocationsDuring(() => openCfb(toArrayBuffer(layout.bytes)).bytes('small'));
+    expect(r.code).toBe('DOC_CORRUPT');
+    expect(r.maxBytes).toBeLessThanOrEqual(layout.bytes.length);
+  });
+
+  it('FAT 섹터 수가 파일 섹터 수를 넘으면 FAT 배열을 잡기 전에 DOC_CORRUPT — DIFAT 체인이 실제로 있어도 (QA36)', () => {
+    // v4: DIFAT 섹터 하나가 FAT 섹터 번호 1023개를 담고, FAT 섹터 하나는 FAT 배열 4KB 가 된다. DIFAT 125개(0.5MB)로
+    // numFat 127,984 를 채우면 FAT 배열이 524MB 다(DIFAT 이 없으면 DIFAT 체인 검사가 먼저 막아 이 검사를 못 본다).
+    const SEC = 4096;
+    const PER = SEC / 4 - 1;
+    const DIFAT = 125;
+    const base = buildCfb({ a: fill(10, 1) }, { sectorSize: SEC }).bytes;
+    const first = base.length / SEC - 1; // 덧붙일 첫 섹터 번호(헤더가 -1 자리)
+    const bytes = new Uint8Array(base.length + DIFAT * SEC);
+    bytes.set(base);
+    for (let i = 0; i < DIFAT; i++) poke32(bytes, (first + i + 1) * SEC + PER * 4, i < DIFAT - 1 ? first + i + 1 : 0xfffffffe);
+    poke32(bytes, 44, 109 + DIFAT * PER); // FAT 섹터 수
+    poke32(bytes, 68, first); // DIFAT 시작
+    poke32(bytes, 72, DIFAT); // DIFAT 섹터 수
+    const r = allocationsDuring(() => openCfb(toArrayBuffer(bytes)));
+    expect(r.code).toBe('DOC_CORRUPT');
+    expect(r.maxBytes).toBeLessThanOrEqual(bytes.length);
+  });
+
+  it('스트림의 마지막 섹터가 잘린 파일 끝에 걸리면 DOC_CORRUPT — 0 으로 채운 바이트를 내지 않는다 (QA36)', () => {
+    // 마지막 섹터는 섹터 수에 들어가고(잘린 꼬리도 센다) 읽을 때 길이로 거른다 — 그 길이 검사를 본다.
+    const layout = buildCfb({ big: fill(5000, 1) }); // 10 섹터
+    const n = layout.bytes.length / 512 - 1; // 덧붙일 섹터 번호
+    const bytes = new Uint8Array(layout.bytes.length + 100); // 512 중 100 바이트만 있는 섹터
+    bytes.set(layout.bytes);
+    poke32(bytes, layout.fatEntryOffset(layout.startSector('big') + 8), n); // 10번째 섹터 → 잘린 섹터
+    poke32(bytes, layout.fatEntryOffset(n), 0xfffffffe);
+    expect(codeOf(() => openCfb(toArrayBuffer(bytes)).bytes('big'))).toBe('DOC_CORRUPT');
+  });
+
+  it('미니 스트림이 미니 섹터 체인보다 짧으면(잘림) DOC_CORRUPT — 0 으로 채운 바이트를 내지 않는다 (QA36)', () => {
+    const layout = buildCfb({ small: fill(200, 1) }); // 미니 섹터 4개 = 256 바이트
+    poke32(layout.bytes, layout.entryOffset('') + 120, 128); // 루트(미니 스트림) 크기를 2 미니 섹터로
+    expect(codeOf(() => openCfb(toArrayBuffer(layout.bytes)).bytes('small'))).toBe('DOC_CORRUPT');
   });
 
   it(`디렉터리 항목이 ${MAX_CFB_ENTRIES}개를 넘으면 DOC_TOO_LARGE`, () => {

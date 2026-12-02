@@ -1,13 +1,15 @@
 import { describe, it, expect, vi } from 'vitest';
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { deflateSync, Inflate } from 'fflate';
-import { TAG, parseRecords, buildTree, inflateBudgeted, readParaText, ctrlIdAt, stripPua } from '../hwp-records';
+import { TAG, RECORD_COST, INFLATE_CHUNK, parseRecords, buildTree, inflateBudgeted, readParaText, ctrlIdAt, stripPua } from '../hwp-records';
 import { T, serialize, para, table, cell } from '../../../../../test/fixtures/hwp-builder';
+import { emptyBlockBomb } from './helpers/deflate-bomb';
 
 const codeOf = (fn: () => unknown): string => {
   try { fn(); } catch (e) { return String((e as { code?: string }).code); }
   return 'no-throw';
 };
+const failCode = (p: Promise<unknown>) => p.then(() => 'no-throw', (e) => String((e as { code?: string }).code));
 const u16s = (...units: number[]) => {
   const b = new Uint8Array(units.length * 2);
   units.forEach((u, i) => { b[i * 2] = u & 0xff; b[i * 2 + 1] = u >>> 8; });
@@ -56,6 +58,18 @@ describe('레코드 분해', () => {
     expect(codeOf(() => parseRecords(b.slice(0, 2)))).toBe('DOC_CORRUPT');
   });
 
+  it('레코드마다 고정 비용(RECORD_COST)을 예산에서 뺀다 — 크기 0 레코드 수로 메모리를 부풀리면 DOC_TOO_LARGE (QA36)', () => {
+    // 크기 0 레코드는 4바이트라 deflate 로 ~1000:1 이다. 푼 바이트만 세면 300MB 예산 안에서 레코드가 수천만 개가
+    // 되어(레코드당 힙 ~213B) 렌더러가 OOM 으로 죽었다.
+    const zeroRecords = (n: number) => serialize(Array.from({ length: n }, () => ({ tag: T.PARA_CHAR_SHAPE, data: new Uint8Array(0) })));
+    const ok = { remaining: 100 * RECORD_COST };
+    expect(parseRecords(zeroRecords(100), ok)).toHaveLength(100);
+    expect(ok.remaining).toBe(0);
+    expect(codeOf(() => parseRecords(zeroRecords(101), { remaining: 100 * RECORD_COST }))).toBe('DOC_TOO_LARGE');
+    // 4만 개(160KB)는 바이트로는 1MB 예산의 16% 지만 레코드 비용은 ~10MB 다
+    expect(codeOf(() => parseRecords(zeroRecords(40_000), { remaining: 1_000_000 }))).toBe('DOC_TOO_LARGE');
+  });
+
   it('레벨이 건너뛰어도(손상) 가장 가까운 얕은 조상에 붙는다', () => {
     const flat = [0, 3, 1].map((level) => ({ tag: 1, level, data: new Uint8Array(0), children: [] }));
     const roots = buildTree(flat);
@@ -65,31 +79,48 @@ describe('레코드 분해', () => {
 });
 
 describe('inflateBudgeted — 문서 전체 누적 예산', () => {
-  it('여러 청크로 나뉘는 입력(>16KB 압축)도 원문을 복원한다', () => {
+  it('여러 청크로 나뉘는 입력(>16KB 압축)도 원문을 복원한다', async () => {
     const src = noise(100_000);
     const z = deflateSync(src);
     expect(z.length).toBeGreaterThan(16 * 1024);
-    expect(inflateBudgeted(z, { remaining: 1_000_000 })).toEqual(src);
+    expect(await inflateBudgeted(z, { remaining: 1_000_000 })).toEqual(src);
   });
 
-  it('예산은 호출 사이에 누적된다 — 각각은 상한 안이어도 합이 넘으면 DOC_TOO_LARGE', () => {
+  it('여러 블록 · 여러 청크에 걸친 텍스트형 스트림을 끝까지 푼다 — 마지막 블록이 시작됐다고 끝난 것이 아니다', async () => {
+    // streamEnded 는 "마지막 블록 표시(f)" 와 "진행 중인 블록 없음(!l)" 둘 다 봐야 한다. 마지막 블록이 청크 경계에
+    // 걸리면 f 만 서고 l 은 남는다 — 그때 멈추면 구역 끝이 조용히 잘린다. 크기를 고루 바꿔 경계 위치를 흩는다.
+    let seed = 1;
+    const words = Array.from({ length: 400 }, (_, i) => `낱말${i} `);
+    for (let k = 0; k < 35; k++) {
+      const n = 3_000 + k * 29_989;
+      let s = '';
+      while (s.length < n) { seed = (seed * 1_103_515_245 + 12_345) >>> 0; s += words[seed % words.length]; }
+      const src = new TextEncoder().encode(s);
+      const z = new Uint8Array(deflateRawSync(src));
+      const out = await inflateBudgeted(z, { remaining: 1e9 });
+      expect(out.length).toBe(src.length);
+      expect(Buffer.compare(out, src)).toBe(0);
+    }
+  });
+
+  it('예산은 호출 사이에 누적된다 — 각각은 상한 안이어도 합이 넘으면 DOC_TOO_LARGE', async () => {
     const budget = { remaining: 150_000 };
     const z = deflateSync(noise(100_000));
-    inflateBudgeted(z, budget);
-    expect(codeOf(() => inflateBudgeted(z, budget))).toBe('DOC_TOO_LARGE');
+    await inflateBudgeted(z, budget);
+    expect(await failCode(inflateBudgeted(z, budget))).toBe('DOC_TOO_LARGE');
   });
 
-  it('압축 폭탄은 다 풀기 전에 멈춘다', () => {
+  it('압축 폭탄은 다 풀기 전에 멈춘다', async () => {
     // 폭탄은 네이티브 zlib 으로 만든다(같은 raw deflate). fflate 의 JS 압축은 커버리지 계측 아래에서 6배
     // 느려져(로컬 0.2 → 1.2초, CI 2.6~5.1초) 이 테스트 시간의 90% 를 **검사 대상이 아닌 준비**가 썼고,
     // 기본 제한 5초를 넘겨 커버리지 게이트를 깼다. 네이티브는 계측과 무관하게 0.07초다.
     const bomb = new Uint8Array(deflateRawSync(new Uint8Array(50_000_000)));
     const budget = { remaining: 1_000_000 };
-    expect(codeOf(() => inflateBudgeted(bomb, budget))).toBe('DOC_TOO_LARGE');
+    expect(await failCode(inflateBudgeted(bomb, budget))).toBe('DOC_TOO_LARGE');
     expect(budget.remaining).toBeGreaterThan(-20_000_000); // 50MB 를 다 푼 뒤가 아니다
   });
 
-  it('스트림 끝 뒤의 꼬리 바이트는 버리고 푼 내용을 낸다 — 꼬리를 계속 밀어 넣지 않는다(O(n²) 방지)', () => {
+  it('스트림 끝 뒤의 꼬리 바이트는 버리고 푼 내용을 낸다 — 꼬리를 계속 밀어 넣지 않는다(O(n²) 방지)', async () => {
     // fflate Inflate 는 스트림이 끝난 뒤 push 된 바이트를 소비하지 않고 내부 버퍼에 이어 붙여 매번 복사한다.
     // 꼬리가 크면 push 횟수 × 버퍼 크기 = O(n²) 이고, 출력이 없어 예산도 걸리지 않는다.
     const src = noise(1_000);
@@ -99,8 +130,8 @@ describe('inflateBudgeted — 문서 전체 누적 예산', () => {
     const push = vi.spyOn(Inflate.prototype, 'push');
     try {
       const t0 = performance.now();
-      expect(inflateBudgeted(padded, { remaining: 1_000_000 })).toEqual(src);
-      // 8MB 꼬리를 16KB 씩 다 넣으면 512회다. 스트림이 첫 청크에서 끝나므로 한 번이면 된다.
+      expect(await inflateBudgeted(padded, { remaining: 1_000_000 })).toEqual(src);
+      // 8MB 꼬리를 청크마다 다 넣으면 수백~수천 회다. 스트림이 첫 청크에서 끝나므로 한 번이면 된다.
       expect(push.mock.calls.length).toBeLessThanOrEqual(2);
       expect(performance.now() - t0).toBeLessThan(2_000);
     } finally {
@@ -108,31 +139,101 @@ describe('inflateBudgeted — 문서 전체 누적 예산', () => {
     }
   });
 
-  it('여러 청크에 걸친 스트림 뒤의 꼬리도 버린다 — 끝난 뒤로는 push 하지 않는다', () => {
+  it('여러 청크에 걸친 스트림 뒤의 꼬리도 버린다 — 끝난 뒤로는 push 하지 않는다', async () => {
     const src = noise(100_000);
     const z = deflateSync(src);
     const padded = new Uint8Array(z.length + 4 * 1024 * 1024);
     padded.set(z, 0);
     const push = vi.spyOn(Inflate.prototype, 'push');
     try {
-      expect(inflateBudgeted(padded, { remaining: 1_000_000 })).toEqual(src);
-      expect(push.mock.calls.length).toBeLessThanOrEqual(Math.ceil(z.length / (16 * 1024)) + 1);
+      expect(await inflateBudgeted(padded, { remaining: 1_000_000 })).toEqual(src);
+      // 청크 크기는 push 시간에 따라 바뀐다(아래 QA36) — 횟수 대신 밀어 넣은 바이트로 본다: 스트림 끝을 넘는 것은
+      // 끝을 담은 청크 하나뿐이다.
+      const pushed = push.mock.calls.reduce((n, c) => n + (c[0] as Uint8Array).length, 0);
+      expect(pushed).toBeLessThanOrEqual(z.length + INFLATE_CHUNK);
     } finally {
       push.mockRestore();
     }
   });
 
-  it('저장(무압축) 블록은 16KB push 에 출력이 0 일 수 있다 — 그것을 스트림 끝으로 오인하지 않는다', () => {
+  it('저장(무압축) 블록은 push 에 출력이 0 일 수 있다 — 그것을 스트림 끝으로 오인하지 않는다', async () => {
     const src = noise(200_000);
     const z = deflateSync(src, { level: 0 });
     const padded = new Uint8Array(z.length + 100_000);
     padded.set(z, 0);
-    expect(sameBytes(inflateBudgeted(z, { remaining: 1_000_000 }), src)).toBe(true);
-    expect(sameBytes(inflateBudgeted(padded, { remaining: 1_000_000 }), src)).toBe(true);
+    expect(sameBytes(await inflateBudgeted(z, { remaining: 1_000_000 }), src)).toBe(true);
+    expect(sameBytes(await inflateBudgeted(padded, { remaining: 1_000_000 }), src)).toBe(true);
   });
 
-  it('deflate 가 아니면 DOC_CORRUPT', () => {
-    expect(codeOf(() => inflateBudgeted(new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff]), { remaining: 1e6 }))).toBe('DOC_CORRUPT');
+  it('deflate 가 아니면 DOC_CORRUPT', async () => {
+    expect(await failCode(inflateBudgeted(new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff]), { remaining: 1e6 }))).toBe('DOC_CORRUPT');
+  });
+
+  it(`한 번에 밀어 넣는 입력은 INFLATE_CHUNK(${INFLATE_CHUNK}) 이하다 — 상한 초과분(최대 비율 ~1032:1)을 그만큼으로 묶는다`, async () => {
+    const z = new Uint8Array(deflateRawSync(new Uint8Array(30_000_000)));
+    const push = vi.spyOn(Inflate.prototype, 'push');
+    try {
+      expect(sameBytes(await inflateBudgeted(z, { remaining: 40_000_000 }), new Uint8Array(30_000_000))).toBe(true);
+      expect(Math.max(...push.mock.calls.map((c) => (c[0] as Uint8Array).length))).toBeLessThanOrEqual(INFLATE_CHUNK);
+    } finally {
+      push.mockRestore();
+    }
+  });
+});
+
+describe('inflateBudgeted — 출력 0 인 블록 반복(QA36): 양보 · 취소 · 작업 시간 상한', () => {
+  // 출력이 없으니 바이트 예산은 걸리지 않는다. fflate 가 동적 블록마다 32768칸 표를 새로 만들어 블록 하나(~29B)가
+  // ~0.2ms — 1MB .hwp 가 렌더러를 9.9초 동기로 잡았고 20ms 취소 타이머가 9896ms 에 실행됐다.
+  const bomb = emptyBlockBomb(6_000); // ~170KB, fflate 로 ~1.3초
+
+  it('(전제) 폭탄은 유효한 deflate 다 — zlib 이 오류 없이 0 바이트로 푼다', () => {
+    expect(inflateRawSync(bomb).length).toBe(0);
+  });
+
+  it('작업 시간이 허용치(timeMs)를 넘으면 다 풀기 전에 DOC_CORRUPT — 유효한 deflate 라도 정상 작성기는 만들지 않는 모양', async () => {
+    const budget = { remaining: 1e9, timeMs: 30 };
+    const t0 = performance.now();
+    expect(await failCode(inflateBudgeted(bomb, budget))).toBe('DOC_CORRUPT');
+    expect(performance.now() - t0).toBeLessThan(600);
+  });
+
+  it('허용치는 문서 전체 누적이다 — 시간을 다 쓴 예산으로는 다음 스트림도 못 푼다', async () => {
+    const budget = { remaining: 1e9, timeMs: 30 };
+    await failCode(inflateBudgeted(bomb, budget));
+    expect(await failCode(inflateBudgeted(emptyBlockBomb(200), budget))).toBe('DOC_CORRUPT');
+  });
+
+  it('정상 스트림은 허용치를 줄이지 않는다 — 넣은 입력·낸 출력만큼 늘어난다', async () => {
+    const budget = { remaining: 1e9, timeMs: 50 };
+    const src = noise(2_000_000);
+    expect(sameBytes(await inflateBudgeted(deflateSync(src), budget), src)).toBe(true);
+    expect(budget.timeMs).toBeGreaterThan(50);
+  });
+
+  it('push 사이마다 pace 를 부른다 — pace 가 취소로 던지면 그대로 ABORTED', async () => {
+    let calls = 0;
+    const pace = vi.fn(() => {
+      calls += 1;
+      return calls >= 3 ? Promise.reject(Object.assign(new Error('aborted'), { code: 'ABORTED' })) : undefined;
+    });
+    expect(await failCode(inflateBudgeted(bomb, { remaining: 1e9 }, pace))).toBe('ABORTED');
+    expect(pace).toHaveBeenCalledTimes(3);
+  });
+
+  it('push 한 번이 오래 걸리면 다음 청크를 줄인다 — 한 번의 동기 구간이 짧다', async () => {
+    const original = Inflate.prototype.push;
+    const spans: number[] = [];
+    const push = vi.spyOn(Inflate.prototype, 'push').mockImplementation(function (this: Inflate, chunk: Uint8Array, final?: boolean) {
+      const t0 = performance.now();
+      try { original.call(this, chunk, final); } finally { spans.push(performance.now() - t0); }
+    });
+    try {
+      await failCode(inflateBudgeted(bomb, { remaining: 1e9, timeMs: 400 }));
+      // 고정 16KB 였을 때 이 폭탄의 push 하나는 ~125ms 였다.
+      expect(Math.max(...spans)).toBeLessThan(60);
+    } finally {
+      push.mockRestore();
+    }
   });
 });
 

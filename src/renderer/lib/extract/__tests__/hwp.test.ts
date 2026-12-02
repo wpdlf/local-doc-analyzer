@@ -6,8 +6,11 @@ import { createHwpExtractor, hwpExtractor } from '../hwp';
 import type { ExtractOptions } from '../types';
 import { buildCfb } from '../../../../../test/fixtures/cfb-builder';
 import {
-  buildHwp, para, table, cell, textBox, picture, groupedPicture, equation, ctrl, serialize, toArrayBuffer, T, type HwpSpec,
+  buildHwp, para, table, cell, textBox, picture, groupedPicture, equation, ctrl, serialize, toArrayBuffer, T, idBytes, type HwpSpec, type Rec,
 } from '../../../../../test/fixtures/hwp-builder';
+import { emptyBlockBomb } from './helpers/deflate-bomb';
+import { MAX_DOC_GRID_CELLS } from '../table';
+import { MAX_PAGE_COUNT } from '../../pdf-parser';
 
 const FIT = vi.fn(async (b: Uint8Array) => ({ base64: `b${b[0]}`, width: 100, height: 100, mimeType: 'image/jpeg' as const }));
 const x = createHwpExtractor({ fitImage: FIT });
@@ -15,6 +18,7 @@ const indexOf = (spec: HwpSpec) => openCfb(toArrayBuffer(buildHwp(spec).bytes));
 const extract = (spec: HwpSpec, opts: ExtractOptions = { extractImages: false }) => x.extract(indexOf(spec), opts);
 const failCode = (p: Promise<unknown>) => p.then(() => 'no-throw', (e) => String((e as { code?: string }).code));
 const LIST = { tag: T.LIST_HEADER, data: new Uint8Array(34) };
+const poke32 = (bytes: Uint8Array, off: number, v: number) => new DataView(bytes.buffer, bytes.byteOffset).setUint32(off, v >>> 0, true);
 
 describe('sniff', () => {
   it('FileHeader 서명이 있는 CFB 만 고른다 — 암호 걸린 OOXML(CFB)·다른 서명은 아니다', () => {
@@ -56,6 +60,34 @@ describe('본문 · 쪽 나눔', () => {
     expect((await extract({ sections: [[p]] })).units[0]).toContain('숨은 표');
   });
 
+  it('같은 종류 컨트롤 여럿은 자리표시 순서대로 하나씩 짝짓는다 — 한 문단에 표 둘 · 수식 둘', async () => {
+    const t = (s: string) => table(1, 1, [cell(0, 0, s)]);
+    const doc = await extract({ sections: [[para(['가', t('표1'), '나', equation('x'), '다', t('표2'), '라', equation('y'), '마'])]] });
+    expect(doc.units[0]).toBe('가\n\n| 표1 |\n| --- |\n\n나 [수식: x] 다\n\n| 표2 |\n| --- |\n\n라 [수식: y] 마');
+  });
+
+  it('구역 스트림은 번호순이다 — 11개 이상이면 사전순(Section10 이 Section2 앞)과 갈린다', async () => {
+    const sections = Array.from({ length: 12 }, (_, i) => [para(`구역${i}`)]);
+    expect((await extract({ sections })).units).toEqual(sections.map((_, i) => `구역${i}`));
+  });
+
+  it('한 구역 안에서도 최상위 문단 200개마다 양보하고 취소를 본다', async () => {
+    // 무압축 · 표 없음 — 압축 해제와 표 처리의 양보가 없어 남는 양보 지점은 구역 시작과 문단 200개마다뿐이다.
+    const index = indexOf({ flags: 0, sections: [Array.from({ length: 1000 }, (_, i) => para(`문단${i}`))] });
+    const ac = new AbortController();
+    // 구역 시작의 양보가 끝난 **뒤**에 취소가 오도록 타이머를 두 겹으로 건다.
+    const onProgress = (cur: number) => { if (cur === 0) setTimeout(() => setTimeout(() => ac.abort(), 0), 0); };
+    expect(await failCode(x.extract(index, { extractImages: false, signal: ac.signal, onProgress }))).toBe('ABORTED');
+    // 양보 횟수 — 구역 시작 1 + 문단 200개마다 5 (yieldToEventLoop 은 setTimeout 0 이다)
+    const spy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      await x.extract(index, { extractImages: false });
+      expect(spy.mock.calls.filter(([, ms]) => !ms).length).toBeGreaterThanOrEqual(1 + 1000 / 200);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('텍스트가 없으면 DOC_NO_TEXT', async () => {
     expect(await failCode(extract({ sections: [[para('')]] }))).toBe('DOC_NO_TEXT');
   });
@@ -93,10 +125,79 @@ describe('표', () => {
     expect(doc.units[0]).toContain('밖 안1 / 안2');
   });
 
+  it('셀이 (0,0)·(780,255) 둘뿐인 표 수십 개 — 781×256 격자로 부풀리지 않고 두 셀 내용은 남긴다 (QA36)', async () => {
+    // 표 450개짜리 4KB .hwp 가 13.7초 · 2.71억 자였다. 표 30개면 수정 전 ~1,800만 자다.
+    const sparse = () => table(781, 256, [cell(0, 0, '처음'), cell(780, 255, '끝')]);
+    const doc = await extract({ sections: [[para(Array.from({ length: 30 }, sparse))]] });
+    const all = doc.units.join('\n');
+    expect(all.length).toBeLessThan(500_000);
+    expect(all.match(/처음/g)).toHaveLength(30);
+    expect(all.match(/끝/g)).toHaveLength(30);
+  });
+
+  it(`문서 전체 격자 칸 예산(${MAX_DOC_GRID_CELLS}) — 큰 병합 셀 표가 많으면 표마다 상한 안이어도 DOC_TOO_LARGE (QA36)`, async () => {
+    const big = () => table(781, 256, [cell(0, 0, '칸', { rowSpan: 781, colSpan: 256 })]); // 표 하나 = 칸 ~20만
+    expect(await failCode(extract({ sections: [[para(Array.from({ length: 6 }, big))]] }))).toBe('DOC_TOO_LARGE');
+    // 예산 안(표 둘)이면 연다
+    await expect(extract({ sections: [[para([big(), big()])]] })).resolves.toBeDefined();
+  });
+
+  it('표 처리 안에서도 양보하고 취소를 본다 — 최상위 문단 하나에 표가 몰려 있어도 (QA36)', async () => {
+    // 시계를 부를 때마다 100ms 가 흐르게 해 양보 지점마다 양보한다. 무압축(flags 0)이라 압축 해제의 양보는 없고,
+    // 문단은 하나라 200개마다의 양보도 없다 — 남는 양보 지점은 표 처리 안뿐이다.
+    let clock = 0;
+    const paced = createHwpExtractor({ fitImage: FIT, now: () => (clock += 100) });
+    const ac = new AbortController();
+    // 구역 시작의 양보가 끝난 **뒤**에 취소가 오도록 타이머를 두 겹으로 건다.
+    const onProgress = (cur: number) => { if (cur === 0) setTimeout(() => setTimeout(() => ac.abort(), 0), 0); };
+    const tables = Array.from({ length: 3 }, (_, i) => table(2, 2, [cell(0, 0, `${i}a`), cell(0, 1, 'b'), cell(1, 0, 'c'), cell(1, 1, 'd')]));
+    const index = indexOf({ flags: 0, sections: [[para(tables)]] });
+    expect(await failCode(paced.extract(index, { extractImages: false, signal: ac.signal, onProgress }))).toBe('ABORTED');
+  });
+
   it('중첩이 깊이 상한(16)을 넘어도 던지지 않고 텍스트를 남긴다', async () => {
     let t = table(1, 1, [cell(0, 0, '가장 안쪽')]);
     for (let i = 0; i < 20; i++) t = table(1, 1, [{ row: 0, col: 0, paras: [para(t)] }]);
     expect((await extract({ sections: [[para(t)]] })).units.join('')).toContain('가장 안쪽');
+  });
+});
+
+describe('글자 겹침 · 덧말 (QA36)', () => {
+  const le16b = (v: number) => [v & 0xff, (v >>> 8) & 0xff];
+  const utf16b = (s: string) => Array.from({ length: s.length }, (_, i) => le16b(s.charCodeAt(i))).flat();
+  /** 글자 겹침(tcps) — id · 글자 수 · 글자 · 테두리 종류 · 안 글자 크기 · 펼침 · 글자 모양 수(0) */
+  const overlap = (chars: string): Rec => ({ tag: T.CTRL_HEADER, data: new Uint8Array([...idBytes('tcps'), ...le16b(chars.length), ...utf16b(chars), 1, 0, 0, 0]) });
+  /** 덧말(tdut) — id · 본말 · 덧말 · 위치 · 크기 비율 · 옵션 · 스타일 · 정렬 */
+  const ruby = (main: string, sub: string): Rec => ({
+    tag: T.CTRL_HEADER,
+    data: new Uint8Array([...idBytes('tdut'), ...le16b(main.length), ...utf16b(main), ...le16b(sub.length), ...utf16b(sub), ...Array<number>(20).fill(0)]),
+  });
+  /** 실물처럼 컨트롤 문자를 23(덧말 · 글자 겹침)으로 — 빌더는 모르는 id 를 11 로 쓴다. */
+  const code23 = (p: Rec): Rec => {
+    const pt = p.children!.find((c) => c.tag === T.PARA_TEXT)!;
+    for (let i = 0; i + 1 < pt.data.length; i += 2) if (pt.data[i] === 11 && pt.data[i + 1] === 0) pt.data[i] = 23;
+    return p;
+  };
+
+  it('글자 겹침(tcps)의 글자를 그 자리에 남긴다 — 공백 · PUA 는 지운다', async () => {
+    const doc = await extract({ sections: [[code23(para(['제', overlap('○ 1'), '조', overlap(String.fromCharCode(0xe001))]))]] });
+    expect(doc.units).toEqual(['제○1조']);
+  });
+
+  it('덧말(tdut)은 본말을 그 자리에 남기고 덧말(작은 글자)은 싣지 않는다', async () => {
+    const doc = await extract({ sections: [[code23(para(['이 ', ruby('漢字', '한자'), ' 표기']))]] });
+    expect(doc.units).toEqual(['이 漢字 표기']);
+  });
+
+  it('표 셀 안과 깊이 상한을 넘은 평문 폴백에서도 잃지 않는다', async () => {
+    const inCell = table(1, 1, [{ row: 0, col: 0, paras: [code23(para(['셀', overlap('2')]))] }]);
+    let deep = table(1, 1, [{ row: 0, col: 0, paras: [code23(para(['깊은 ', ruby('본말', '작은글자'), overlap('3')]))] }]);
+    for (let i = 0; i < 20; i++) deep = table(1, 1, [{ row: 0, col: 0, paras: [para(deep)] }]);
+    const all = (await extract({ sections: [[para(inCell), para(deep)]] })).units.join('\n');
+    expect(all).toContain('셀2');
+    expect(all).toContain('본말');
+    expect(all).toContain('3');
+    expect(all).not.toContain('작은글자');
   });
 });
 
@@ -178,6 +279,22 @@ describe('그림', () => {
     expect(doc.images.map((i) => i.base64)).toEqual(['b1']);
   });
 
+  it('그림 스트림 읽기(CFB 체인)가 깨져도 그 그림만 건너뛴다 — 본문을 다 읽고 문서 전체를 버리지 않는다 (QA36)', async () => {
+    // 설계 §3.4: 그림 하나 실패 → 그 그림만. 읽기(index.bytes)가 try 밖이라 이미지 분석 ON 이면 "손상된 파일" 이었다.
+    const layout = buildHwp({ bins: [bin(1), bin(2)], sections: [[para(['a', picture(1), picture(2)])]] });
+    poke32(layout.bytes, layout.entryOffset('BinData/BIN0001.jpg') + 116, 0x00ffffff);
+    const doc = await x.extract(openCfb(toArrayBuffer(layout.bytes)), { extractImages: true });
+    expect(doc.units).toEqual(['a']);
+    expect(doc.images.map((i) => i.base64)).toEqual(['b2']);
+  });
+
+  it('무압축 문서(flags bit0 = 0)의 그림(압축 설정 "문서 따름")은 풀지 않고 그대로 싣는다', async () => {
+    // JPEG SOI(FF D8)로 시작 — deflate 로 풀려 하면 첫 바이트가 BTYPE=11(예약)이라 실패해 그림이 빠진다.
+    const jpeg = Uint8Array.from({ length: 64 }, (_, i) => [0xff, 0xd8, 0xff, 0xe0][i] ?? 7);
+    const doc = await extract({ flags: 0, bins: [{ id: 1, ext: 'jpg', bytes: jpeg }], sections: [[para(['a', picture(1)])]] }, { extractImages: true });
+    expect(doc.images.map((i) => i.base64)).toEqual(['b255']);
+  });
+
   it('extractImages=false 면 그림을 풀지도 않는다', async () => {
     FIT.mockClear();
     const doc = await extract({ bins: [bin(1)], sections: [[para(['a', picture(1)])]] });
@@ -198,6 +315,12 @@ describe('거절 · 손상 · 상한', () => {
     ['DocInfo 없음', { omit: ['DocInfo'] }, 'DOC_CORRUPT'],
   ])('%s → %s', async (_name, over, code) => {
     expect(await failCode(extract({ sections: [[para('본문')]], ...over }))).toBe(code);
+  });
+
+  it(`단위가 MAX_PAGE_COUNT(${MAX_PAGE_COUNT}) 를 넘으면 PDF_TOO_MANY_PAGES — 경계(${MAX_PAGE_COUNT}개)는 연다`, async () => {
+    const pages = (n: number) => [Array.from({ length: n }, (_, i) => para(`쪽${i}`, { breakType: 0x04 }))];
+    expect((await extract({ sections: pages(MAX_PAGE_COUNT) })).units).toHaveLength(MAX_PAGE_COUNT);
+    expect(await failCode(extract({ sections: pages(MAX_PAGE_COUNT + 1) }))).toBe('PDF_TOO_MANY_PAGES');
   });
 
   it('구역 하나가 깨지면 일부만 내지 않고 문서 전체가 DOC_CORRUPT (압축 · 무압축)', async () => {
@@ -260,6 +383,22 @@ describe('거절 · 손상 · 상한', () => {
     await expect(small.extract(openCfb(toArrayBuffer(one.bytes)), { extractImages: false })).resolves.toBeDefined();
   });
 
+  it('레코드 수 증폭 — 크기 0 레코드가 많은 구역·DocInfo 는 레코드 비용으로 DOC_TOO_LARGE (QA36)', async () => {
+    // 문단 하나 아래 크기 0 자식 2만 개: 풀면 80KB 뿐이라 바이트로는 2MB 상한 안이다. 레코드당 비용을 세지 않으면
+    // 통과하고, 실제 공격(같은 모양 100만 개 = 7KB .hwp)은 힙을 수백 MB 늘렸다.
+    const zeros = Array.from({ length: 20_000 }, () => ({ tag: T.PARA_CHAR_SHAPE, data: new Uint8Array(0) }));
+    const body = serialize([{ ...para('본문'), children: [...para('본문').children!, ...zeros] }]);
+    const small = createHwpExtractor({ fitImage: FIT, maxInflateBytes: 2_000_000 });
+    expect(await failCode(small.extract(indexOf({ sections: [[para('x')]], override: { 'BodyText/Section0': deflateSync(body) } }), { extractImages: false })))
+      .toBe('DOC_TOO_LARGE');
+    const info = serialize(zeros);
+    expect(await failCode(small.extract(indexOf({ sections: [[para('x')]], override: { DocInfo: deflateSync(info) } }), { extractImages: false })))
+      .toBe('DOC_TOO_LARGE');
+    // 같은 구역도 기본 예산(300MB)이면 연다 — 상한은 레코드 ~120만 개 수준이다
+    await expect(x.extract(indexOf({ sections: [[para('x')]], override: { 'BodyText/Section0': deflateSync(body) } }), { extractImages: false }))
+      .resolves.toMatchObject({ units: ['본문'] });
+  });
+
   it('무압축 그림도 같은 예산으로 센다', async () => {
     const pic = new Uint8Array(80_000).fill(7);
     const spec: HwpSpec = { flags: 0, bins: [{ id: 1, ext: 'jpg', bytes: pic }], sections: [[para(['본문', picture(1)])]] };
@@ -267,6 +406,42 @@ describe('거절 · 손상 · 상한', () => {
     expect(await failCode(small.extract(indexOf(spec), { extractImages: true }))).toBe('DOC_TOO_LARGE');
     // 그림을 싣지 않으면 읽지 않으므로 같은 상한 안이다
     await expect(small.extract(indexOf(spec), { extractImages: false })).resolves.toBeDefined();
+  });
+});
+
+describe('출력 0 인 deflate 블록 반복 (QA36)', () => {
+  // 유효한 deflate 지만 fflate 가 블록마다 표를 새로 만들어 1MB 에 9.9초 동기 정지였다 — 20ms 취소 타이머가 9896ms 에 실행.
+  const bomb = emptyBlockBomb(40_000); // ~1.1MB, fflate 로 ~9초 분량
+
+  it('구역이 폭탄이어도 렌더러를 잡지 않는다 — 20ms 취소가 곧바로 ABORTED', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const t0 = performance.now();
+    const code = await failCode(x.extract(indexOf({ sections: [[para('a')], [para('b')]], override: { 'BodyText/Section1': bomb } }), { extractImages: false, signal: ac.signal }));
+    expect(code).toBe('ABORTED');
+    expect(performance.now() - t0).toBeLessThan(600);
+  });
+
+  it('작업 시간 허용치를 넘으면 문서 전체 DOC_CORRUPT (구역 손상과 같은 취급)', async () => {
+    const t0 = performance.now();
+    expect(await failCode(extract({ sections: [[para('a')], [para('b')]], override: { 'BodyText/Section1': bomb } }))).toBe('DOC_CORRUPT');
+    expect(performance.now() - t0).toBeLessThan(4_000); // 기본 허용치 ~1초 — 끝까지 풀면 ~9초
+  });
+
+  it('그림 스트림이 폭탄이어도 취소가 먹는다', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const spec: HwpSpec = { bins: [{ id: 1, ext: 'jpg', bytes: new Uint8Array(64) }], override: { 'BinData/BIN0001.jpg': bomb }, sections: [[para(['a', picture(1)])]] };
+    const t0 = performance.now();
+    expect(await failCode(x.extract(indexOf(spec), { extractImages: true, signal: ac.signal }))).toBe('ABORTED');
+    expect(performance.now() - t0).toBeLessThan(600);
+  });
+
+  it('그림 스트림 폭탄은 허용치를 넘으면 그 그림만 건너뛴다 (본문은 낸다)', async () => {
+    const spec: HwpSpec = { bins: [{ id: 1, ext: 'jpg', bytes: new Uint8Array(64) }], override: { 'BinData/BIN0001.jpg': bomb }, sections: [[para(['a', picture(1)])]] };
+    const doc = await x.extract(indexOf(spec), { extractImages: true });
+    expect(doc.units).toEqual(['a']);
+    expect(doc.images).toEqual([]);
   });
 });
 
