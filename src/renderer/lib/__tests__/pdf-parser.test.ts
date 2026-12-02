@@ -153,6 +153,29 @@ describe('PDF Parser - detectChapters via parsePdf (multi-chapter)', () => {
     expect(c1.text).toMatch(/제1장 시작/);
   });
 
+  // QA36(Medium): macOS 에서 만든 문서는 한글이 NFD(자모 분리)로 들어오는 일이 흔하다. 종전엔 그대로 실어
+  // 챕터 패턴(/^제?\d+[장절]/)이 '제' · '장' 을 못 알아봐 장 분할이 사라지고, 사용자가 입력한(NFC) 검색어가 본문과
+  // 맞지 않았다. 쪽 텍스트는 추출 직후 NFC 로 맞춘다 — 쪽 수 · 경계는 그대로다.
+  it('NFD(자모 분리) 한글 쪽 텍스트를 NFC 로 맞춰 싣고, 그 위에서 장을 찾는다', async () => {
+    const nfc = [
+      '제1장 서론 이 문서의 도입부 본문 텍스트입니다 충분히 길게 작성',
+      '본문 페이지 내용이 이어집니다 챕터 헤딩 아님',
+      '제2장 본론 두 번째 장의 시작 본문 텍스트입니다 충분히 길게',
+    ];
+    const nfd = nfc.map((s) => s.normalize('NFD'));
+    expect(nfd[0]).not.toBe(nfc[0]); // 전제: 입력이 실제로 NFD 다
+    (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({ promise: Promise.resolve(mockPdfWithPages(nfd)) });
+    const { parsePdf } = await import('../pdf-parser');
+    const doc = await parsePdf(new ArrayBuffer(10), 'm.pdf', '/m.pdf');
+    expect(doc.pageCount).toBe(3);
+    expect(doc.pageTexts).toEqual(nfc);
+    expect(doc.extractedText).toBe(nfc.join('\n\n'));
+    expect(doc.chapters.map((c) => [c.title, c.startPage, c.endPage])).toEqual([
+      [expect.stringMatching(/^제1장 서론/), 1, 2],
+      [expect.stringMatching(/^제2장 본론/), 3, 3],
+    ]);
+  });
+
   it('헤딩이 전혀 없으면 10페이지 단위 청크로 분할(fallback)', async () => {
     const pages = Array.from({ length: 12 }, (_, i) => `${i + 1}페이지 일반 본문 텍스트입니다 충분히 길게 작성된 내용`);
     (pdfjsLib.getDocument as ReturnType<typeof vi.fn>).mockReturnValue({ promise: Promise.resolve(mockPdfWithPages(pages)) });

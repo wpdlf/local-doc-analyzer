@@ -220,6 +220,15 @@ describe('parsePdf OCR 배선 — 회로차단기와 실패 판정', () => {
     expect(P.ocrPage).toHaveBeenCalledTimes(9);
   });
 
+  // QA36: OCR 결과도 텍스트 층과 같은 정규화(normalizeUnitText) — 자모 분리(NFD)로 와도 NFC 로 싣는다.
+  it('OCR 결과가 NFD(자모 분리) 한글이어도 쪽 텍스트는 NFC 다', async () => {
+    mockPdf(3);
+    ocrReturns(() => LONG.normalize('NFD'));
+    const doc = await parsePdf(pdfBuf(), 'scan.pdf', '/d/scan.pdf', { enableOcrFallback: true });
+    expect(doc.isOcr).toBe(true);
+    expect(doc.pageTexts).toEqual([LONG, LONG, LONG]);
+  });
+
   it('ABORTED 는 회로차단기에 삼켜지지 않고 그대로 전파된다', async () => {
     mockPdf(9);
     P.ocrPage.mockResolvedValue({ success: false, code: 'ABORTED' });

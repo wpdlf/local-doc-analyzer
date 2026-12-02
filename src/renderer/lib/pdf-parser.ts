@@ -119,6 +119,20 @@ export function imageSignature(img: Pick<PageImage, 'base64' | 'width' | 'height
   return `${img.mimeType}|${img.width}x${img.height}|${b.length}|${head}|${tail}`;
 }
 
+/**
+ * 단위(쪽 · 슬라이드) 텍스트의 유니코드 정규화 — **모든 포맷의 단일 출처**(QA36 Medium).
+ *
+ * macOS 에서 만든 문서(PDF 텍스트 층 · DOCX · PPTX · HWPX)는 한글이 NFD(자모 분리: '제' = ᄌ+ᅦ)로 들어오는 일이
+ * 흔하다. 그대로 실으면 장 패턴(/^제?\d+[장절]/)이 '제' · '장' 을 못 알아봐 장 분할이 사라지고, 사용자가 입력한
+ * NFC 검색어 · Q&A 키워드가 본문과 맞지 않으며, LLM 에는 자모 조각으로 간다. 추출 직후, 장 판정 **전에** 단위마다
+ * NFC 로 맞춘다 — 호출자는 parsePdf(쪽 텍스트 · OCR 결과)와 toPdfDocument(추출기 단위 · 제목 · 섹션 이름) 둘뿐이고,
+ * 모든 포맷은 그 둘 중 하나를 지난다. 단위 안에서만 바꾸므로 단위 수 · 경계 · 그림 위치(pageIndex)는 그대로다
+ * (문자 오프셋을 싣는 필드는 없다). 이미 NFC 인 텍스트는 그대로 돌아온다.
+ */
+export function normalizeUnitText(text: string): string {
+  return text.normalize('NFC');
+}
+
 /** pdfjs TextItem 중 본 조립기가 쓰는 필드만 (테스트가 최소 픽스처로 구동할 수 있도록). */
 export interface TextItemLike {
   str?: string;
@@ -443,7 +457,7 @@ export async function parsePdf(
         promises.push(
           pdf.getPage(i + 1).then(async (page) => {
             // 텍스트는 그림 추출과 동시에 시작한다 — 그림 쪽이 "쪽을 덮는 그림" 을 만나면 이 결과를 기다린다(QA36).
-            const textPromise = page.getTextContent().then((tc) => assemblePageText(tc.items));
+            const textPromise = page.getTextContent().then((tc) => normalizeUnitText(assemblePageText(tc.items)));
             // 이미지 추출 — 캡 검사를 Promise 진입 시점에 수행 (R28: 배치 동시성으로 캡이 우회되지 않도록)
             // 같은 배치의 다른 페이지 promise가 이미 캡을 채웠을 수 있으므로 await 진입 직전에 재확인.
             const imagePromise = (async (): Promise<PageImage[]> => {
@@ -737,7 +751,8 @@ async function ocrFallback(
                 { code: result.code },
               );
             }
-            return (result.success && result.text) ? result.text : '';
+            // QA36: OCR 결과도 쪽 텍스트와 같은 정규화(normalizeUnitText) — 모델이 자모 분리로 낼 수도 있다.
+            return (result.success && result.text) ? normalizeUnitText(result.text) : '';
           } finally {
             if (signal) signal.removeEventListener('abort', onAbort);
           }

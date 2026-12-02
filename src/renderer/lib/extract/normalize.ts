@@ -1,5 +1,5 @@
 import type { Chapter, PageImage, PdfDocument } from '../../types';
-import { detectChapters } from '../pdf-parser';
+import { detectChapters, normalizeUnitText } from '../pdf-parser';
 import type { ExtractedDoc } from './types';
 
 /**
@@ -61,7 +61,8 @@ function headingBoundaries(ex: ExtractedDoc, length: number): Boundary[] | null 
 
   const kept: Boundary[] = [];
   for (const c of candidates) {
-    const title = c.title.trim();
+    // QA36: 제목도 단위 텍스트와 같은 정규화 — 아래 (d) 의 같은 제목 비교가 NFD · NFC 표기 차이에 갈리지 않는다.
+    const title = normalizeUnitText(c.title).trim();
     if (!title) continue;
     const start = clampUnitIndex(c.unitIndex, length);
     const prev = kept[kept.length - 1];
@@ -105,7 +106,9 @@ export function toPdfDocument(
   ex: ExtractedDoc,
   meta: { fileName: string; filePath: string },
 ): PdfDocument {
-  const pageTexts = [...ex.units];
+  // QA36(Medium): 모든 추출기(DOCX · PPTX · HWPX · HWP)가 지나는 한 곳 — 단위마다 NFC 로 맞춘 뒤 장을 판정한다
+  // (normalizeUnitText 참조). 단위 수는 그대로라 아래 그림 위치 clamp · 챕터 경계가 바뀌지 않는다.
+  const pageTexts = ex.units.map(normalizeUnitText);
 
   const images: PageImage[] = ex.images.map((img, i) => ({
     pageIndex: clampUnitIndex(img.unitIndex, pageTexts.length),

@@ -303,6 +303,42 @@ describe('toPdfDocument — 제목 챕터는 단위를 분할한다 (QA35)', () 
   });
 });
 
+// QA36(Medium): macOS 에서 만든 DOCX · PPTX · HWPX 는 한글이 NFD(자모 분리)로 들어오는 일이 흔하다. 모든 추출기가
+// 지나는 이 한 곳에서 단위 텍스트 · 제목을 NFC 로 맞춘다 — 단위 수 · 경계 · 그림 위치는 그대로다.
+describe('toPdfDocument — NFD 한글을 NFC 로 (QA36)', () => {
+  const NFD = (s: string) => s.normalize('NFD');
+
+  it('단위 텍스트 · extractedText 를 NFC 로 싣고, 단위 수와 그림 위치는 그대로다', () => {
+    const nfc = ['첫째 쪽 한국어 본문', '둘째 쪽 — 그림 설명', '셋째 쪽'];
+    expect(NFD(nfc[0]!)).not.toBe(nfc[0]); // 전제: 입력이 실제로 NFD 다
+    const img = { unitIndex: 1, base64: 'AA==', width: 100, height: 100, mimeType: 'image/png' as const };
+    const doc = toPdfDocument({ ...base, units: nfc.map(NFD), images: [img] }, meta);
+    expect(doc.pageTexts).toEqual(nfc);
+    expect(doc.pageCount).toBe(3);
+    expect(doc.extractedText).toBe(nfc.join('\n\n'));
+    expect(doc.images.map((i) => i.pageIndex)).toEqual([1]);
+  });
+
+  it('제목 · 섹션 이름도 NFC 로 — 챕터 제목과 직전 제목 흡수(같은 제목) 비교가 정규화된 값으로 이뤄진다', () => {
+    const units = ['가', '나', '다', '라'].map(NFD);
+    const headings: ExtractedHeading[] = [
+      { level: 1, title: NFD('서론'), unitIndex: 0 },
+      { level: 1, title: '서론', unitIndex: 1 }, // NFC 로 적힌 같은 제목 — "(계속)" 반복으로 흡수돼야 한다
+      { level: 1, title: NFD('본론'), unitIndex: 2 },
+    ];
+    const cs = toPdfDocument({ ...base, units, headings }, meta).chapters;
+    expect(cs.map((c) => [c.title, c.startPage, c.endPage])).toEqual([['서론', 1, 2], ['본론', 3, 4]]);
+    expect(cs[0]!.text).toBe('가\n\n나');
+  });
+
+  it('제목 정보가 없는 문서는 NFC 로 맞춘 본문에서 장을 찾는다(detectChapters 폴백)', () => {
+    const nfc = ['제1장 서론\n본문', '이어지는 본문', '제2장 본론\n본문'];
+    const cs = toPdfDocument({ ...base, units: nfc.map(NFD) }, meta).chapters;
+    expect(cs.map((c) => [c.startPage, c.endPage])).toEqual([[1, 2], [3, 3]]);
+    expect(cs[0]!.title).toMatch(/^제1장 서론/);
+  });
+});
+
 describe('toPdfDocument — 폴백 챕터 제목의 단위 (QA35)', () => {
   // 제목·섹션이 없는 덱은 detectChapters 의 10단위 묶음으로 떨어진다. unitKind 를 넘기지 않으면
   // 기본값 'page' 가 되어 슬라이드 덱의 챕터가 "페이지 1~10" 으로 저장된다(세션에 영구히).
