@@ -156,10 +156,14 @@ async function openContainerDocument(
     throwIfAborted(opts.signal);
     extractor = chain.resolveExtractor(index, isCfb ? 'cfb' : 'zip');
     if (!extractor) {
-      // HWP 가 아닌 CFB 는 암호 걸린 OOXML 이다(MS-OFFCRYPTO 는 zip 을 CFB 로 감싼다) — v1.11.0 까지와 같은 안내.
-      return isCfb
-        ? chain.extractFail('DOC_ENCRYPTED', 'compound file without hwp header')
-        : chain.extractFail('DOC_UNSUPPORTED', 'no extractor matched', { list: SUPPORTED_LABEL });
+      // 암호 걸린 OOXML 은 MS-OFFCRYPTO 가 zip 을 CFB 로 감싼 것이다 — 그 표지인 EncryptionInfo · EncryptedPackage
+      // 스트림이 있을 때만 암호 안내를 한다. QA36(Low): 종전엔 HWP 가 아닌 CFB 를 전부 암호로 안내해, Word 97 · Excel 97
+      // 파일의 확장자만 바꾼 경우에도 "암호를 해제하라" 고 했다. 나머지 CFB 는 모르는 zip 과 같은 미지원 안내다.
+      // CFB 디렉터리 이름 비교는 대소문자를 가리지 않는다(MS-CFB 2.6.4).
+      if (isCfb && index.names().some((n) => /^(encryptioninfo|encryptedpackage)$/i.test(n))) {
+        return chain.extractFail('DOC_ENCRYPTED', 'encrypted ooxml (MS-OFFCRYPTO)');
+      }
+      return chain.extractFail('DOC_UNSUPPORTED', 'no extractor matched', { list: SUPPORTED_LABEL });
     }
     const extracted = await extractor.extract(index, {
       extractImages: opts.extractImages,

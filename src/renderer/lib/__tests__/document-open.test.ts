@@ -513,6 +513,24 @@ describe('openDocumentData — 포맷 dispatch (Task10 리뷰 라운드1)', () =
     expect(useAppStore.getState().error?.code).toBe('DOC_ENCRYPTED');
   });
 
+  // QA36(Low): HWP 가 아닌 CFB 를 전부 "암호 걸린 문서" 로 안내했다 — Word 97(.doc) · Excel 97 을 .docx · .hwp 로
+  // 이름만 바꾼 파일에 "암호를 해제하라" 고 하면 사용자는 있지도 않은 암호를 찾는다. 암호 안내는 MS-OFFCRYPTO 의
+  // 두 스트림(EncryptionInfo · EncryptedPackage)이 있을 때만, 나머지는 zip 형제(모르는 zip)와 같은 미지원 안내다.
+  it('HWP 도 암호 OOXML 도 아닌 CFB(Word 97 을 .docx 로)는 암호 안내가 아니라 DOC_UNSUPPORTED 다', async () => {
+    const cfb = buildCfb({ WordDocument: new Uint8Array(4096), '1Table': new Uint8Array(512) }).bytes;
+    await openDocumentData(toArrayBuffer(cfb), 'old.docx', '/d/old.docx');
+    const s = useAppStore.getState();
+    expect(s.error?.code).toBe('DOC_UNSUPPORTED');
+    expect(s.error?.message).toBe(t('doc.unsupported', { list: SUPPORTED_LABEL }));
+    expect(s.error?.message).not.toBe(t('doc.encrypted'));
+  });
+
+  it('암호 스트림 중 하나만 있어도(EncryptedPackage) 암호 안내다 — 이름 대소문자는 가리지 않는다', async () => {
+    const cfb = buildCfb({ encryptedpackage: new Uint8Array(5000) }).bytes;
+    await openDocumentData(toArrayBuffer(cfb), 'locked.pptx', '/d/locked.pptx');
+    expect(useAppStore.getState().error?.code).toBe('DOC_ENCRYPTED');
+  });
+
   it('CFB 매직만 있고 구조가 깨졌으면 DOC_CORRUPT 다 (손상 zip 과 같은 취급)', async () => {
     const cfb = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]);
     await openDocumentData(cfb.buffer, 'locked.docx', '/d/locked.docx');
