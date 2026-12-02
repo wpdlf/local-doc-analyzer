@@ -68,19 +68,29 @@ export function makePng(opts: { transparent?: boolean; seed?: number } = {}): Bu
 const BODY = 'This page has a paragraph of real text so that the document is not treated as a scan and no OCR is attempted. '
   + 'The figure below belongs to the page.';
 
-/** 본문 한 문단 + 그림 한 장(없으면 본문만)인 1쪽 PDF. */
-export async function makeImagePdf(image: { png: Buffer } | { jpeg: Buffer } | null): Promise<Buffer> {
+/**
+ * 본문 한 문단 + 그림 한 장(없으면 본문만)인 1쪽 PDF.
+ *
+ * `fullPage` — 그림이 쪽 전체를 덮고 본문이 그 위에 얹힌 **검색 가능한 스캔** 꼴(스캐너의 OCR 텍스트 층). 본문은
+ * 공백 빼고 200자를 넘게 반복한다(pdf-parser 의 PAGE_COVER_MIN_TEXT_CHARS). QA36: 이 쪽 사진은 본문과 같은
+ * 내용이라 Vision 대상이 아니다.
+ */
+export async function makeImagePdf(
+  image: { png: Buffer } | { jpeg: Buffer } | null,
+  opts: { fullPage?: boolean } = {},
+): Promise<Buffer> {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const page = doc.addPage([595, 842]);
-  page.drawText(BODY, { x: 50, y: 780, size: 12, font, maxWidth: 500, lineHeight: 16 });
   if (image) {
     // 복사해서 넘긴다 — pdf-lib 의 JPEG 임베더는 `.buffer` 를 오프셋 없이 읽는데, 작은 Buffer 는 Node 의 공용 풀을
     // 나눠 쓰므로(byteOffset ≠ 0) 그대로 주면 남의 바이트를 읽고 "SOI not found" 로 끝난다.
     const embedded = 'png' in image
       ? await doc.embedPng(Uint8Array.from(image.png))
       : await doc.embedJpg(Uint8Array.from(image.jpeg));
-    page.drawImage(embedded, { x: 50, y: 480, width: 240, height: 240 });
+    if (opts.fullPage) page.drawImage(embedded, { x: 0, y: 0, width: 595, height: 842 });
+    else page.drawImage(embedded, { x: 50, y: 480, width: 240, height: 240 });
   }
+  page.drawText(opts.fullPage ? `${BODY} `.repeat(3) : BODY, { x: 50, y: 780, size: 12, font, maxWidth: 500, lineHeight: 16 });
   return Buffer.from(await doc.save());
 }

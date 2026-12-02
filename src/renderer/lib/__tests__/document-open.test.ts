@@ -233,20 +233,23 @@ describe('openDocumentData — 성공 오케스트레이션', () => {
     // 모든 이미지가 MAX_IMAGE_PIXELS 초과로 거절되는 문서(300 DPI 스캔) — 채택 수는 영원히 0.
     const huge = { width: 3000, height: 3000, data: new Uint8ClampedArray(4), kind: 3 };
     const opsPerPage = 40;
-    const getOperatorList = vi.fn(() => Promise.resolve({
+    // QA36: 그림 id 는 pdfjs 처럼 쪽마다 · 그림마다 다르다(img_p{쪽}_{n}). 종전 흉내는 60쪽 전부에 같은 'img_dup' 을
+    // 썼는데, 같은 objId 의 반복 참조는 이제 한 번만 센다(같은 그림이다) — 그러면 이 테스트가 겨누는 "서로 다른
+    // 거절 그림이 계속 나오는 문서" 가 아니게 된다.
+    const getOperatorList = vi.fn((pageNo: number) => Promise.resolve({
       fnArray: new Array(opsPerPage).fill(85),                       // OPS.paintImageXObject
-      argsArray: new Array(opsPerPage).fill(['img_dup']),
+      argsArray: Array.from({ length: opsPerPage }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
     }));
-    const page = {
+    const makePage = (pageNo: number) => ({
       getTextContent: () => Promise.resolve({ items: [{ str: 'A'.repeat(80), transform: [12, 0, 0, 12, 0, 700], width: 100 }] }),
-      getOperatorList,
+      getOperatorList: () => getOperatorList(pageNo),
       objs: { get: (_n: string, cb: (o: unknown) => void) => cb(huge) },
       getViewport: () => ({ width: 600, height: 800 }),
       render: () => ({ promise: Promise.resolve() }),
       cleanup: () => {},
-    };
+    });
     P.getDocument.mockReturnValue({
-      promise: Promise.resolve({ numPages: 60, getPage: vi.fn(() => Promise.resolve(page)), destroy: vi.fn(() => Promise.resolve()) }),
+      promise: Promise.resolve({ numPages: 60, getPage: vi.fn((n: number) => Promise.resolve(makePage(n))), destroy: vi.fn(() => Promise.resolve()) }),
     });
     useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, provider: 'ollama', enableOcrFallback: false, enableImageAnalysis: true } });
 
@@ -282,17 +285,21 @@ describe('openDocumentData — 성공 오케스트레이션', () => {
     g.OffscreenCanvas = FakeOffscreenCanvas; g.ImageData = FakeImageData;
     const setNotice = vi.spyOn(useAppStore.getState(), 'setNotice');
     try {
-      const page = {
+      // QA36: 그림 id 는 쪽마다 · 그림마다 다르다(img_p{쪽}_{n}) — 같은 objId 반복은 이제 한 그림으로 센다.
+      const makePage = (pageNo: number) => ({
         getTextContent: () => Promise.resolve({ items: [{ str: 'A'.repeat(80), transform: [12, 0, 0, 12, 0, 700], width: 100 }] }),
-        getOperatorList: vi.fn(() => Promise.resolve({ fnArray: new Array(20).fill(85), argsArray: new Array(20).fill(['img']) })),
+        getOperatorList: vi.fn(() => Promise.resolve({
+          fnArray: new Array(20).fill(85),
+          argsArray: Array.from({ length: 20 }, (_, k) => [`img_p${pageNo - 1}_${k + 1}`]),
+        })),
         objs: { get: (_n: string, cb: (o: unknown) => void) => cb(fakeImage) },
         getViewport: () => ({ width: 600, height: 800 }),
         render: () => ({ promise: Promise.resolve() }),
         cleanup: () => {},
-      };
+      });
       // 10페이지 × 페이지당 10장(MAX_IMAGES_PER_PAGE) = 100 신규 > 50 예산
       P.getDocument.mockReturnValue({
-        promise: Promise.resolve({ numPages: 10, getPage: vi.fn(() => Promise.resolve(page)), destroy: vi.fn(() => Promise.resolve()) }),
+        promise: Promise.resolve({ numPages: 10, getPage: vi.fn((n: number) => Promise.resolve(makePage(n))), destroy: vi.fn(() => Promise.resolve()) }),
       });
       useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, provider: 'ollama', enableOcrFallback: false, enableImageAnalysis: true, uiLanguage: 'ko' }, notice: null });
 
@@ -503,6 +510,24 @@ describe('openDocumentData — 포맷 dispatch (Task10 리뷰 라운드1)', () =
   it('v4(4096 바이트 섹터) CFB 의 암호 걸린 OOXML 도 DOC_CORRUPT 로 빠지지 않고 DOC_ENCRYPTED 다', async () => {
     const cfb = buildCfb({ EncryptionInfo: new Uint8Array(200), EncryptedPackage: new Uint8Array(5000) }, { sectorSize: 4096 }).bytes;
     await openDocumentData(toArrayBuffer(cfb), 'locked.xlsx', '/d/locked.xlsx');
+    expect(useAppStore.getState().error?.code).toBe('DOC_ENCRYPTED');
+  });
+
+  // QA36(Low): HWP 가 아닌 CFB 를 전부 "암호 걸린 문서" 로 안내했다 — Word 97(.doc) · Excel 97 을 .docx · .hwp 로
+  // 이름만 바꾼 파일에 "암호를 해제하라" 고 하면 사용자는 있지도 않은 암호를 찾는다. 암호 안내는 MS-OFFCRYPTO 의
+  // 두 스트림(EncryptionInfo · EncryptedPackage)이 있을 때만, 나머지는 zip 형제(모르는 zip)와 같은 미지원 안내다.
+  it('HWP 도 암호 OOXML 도 아닌 CFB(Word 97 을 .docx 로)는 암호 안내가 아니라 DOC_UNSUPPORTED 다', async () => {
+    const cfb = buildCfb({ WordDocument: new Uint8Array(4096), '1Table': new Uint8Array(512) }).bytes;
+    await openDocumentData(toArrayBuffer(cfb), 'old.docx', '/d/old.docx');
+    const s = useAppStore.getState();
+    expect(s.error?.code).toBe('DOC_UNSUPPORTED');
+    expect(s.error?.message).toBe(t('doc.unsupported', { list: SUPPORTED_LABEL }));
+    expect(s.error?.message).not.toBe(t('doc.encrypted'));
+  });
+
+  it('암호 스트림 중 하나만 있어도(EncryptedPackage) 암호 안내다 — 이름 대소문자는 가리지 않는다', async () => {
+    const cfb = buildCfb({ encryptedpackage: new Uint8Array(5000) }).bytes;
+    await openDocumentData(toArrayBuffer(cfb), 'locked.pptx', '/d/locked.pptx');
     expect(useAppStore.getState().error?.code).toBe('DOC_ENCRYPTED');
   });
 
@@ -864,6 +889,23 @@ describe('openDocumentData — pdfBytesCopy 할당 실패 (Task10 리뷰 라운�
 describe('cancelDocumentParse', () => {
   it('진행 중 파싱이 없으면 안전하게 no-op', () => {
     expect(() => cancelDocumentParse()).not.toThrow();
+  });
+
+  // QA36(Low): 마지막 쪽 처리 중에 취소하면 parsePdf 가 정상 반환할 수 있다 — 종전 openDocumentData 는 supersede 만
+  // 확인해 취소한 문서를 그대로 열었다(취소 버튼을 눌렀는데 문서가 열린다).
+  it('마지막 쪽 처리 중에 취소하면 parsePdf 가 정상 반환해도 문서를 열지 않는다', async () => {
+    const pdf = P.fakePdf(2, GOOD_ITEMS);
+    const pages = [await pdf.getPage(), await pdf.getPage()];
+    const last = pages[1]!;
+    const lastText = last.getTextContent;
+    last.getTextContent = () => { cancelDocumentParse(); return lastText(); };
+    const getPage = vi.fn((n: number) => Promise.resolve(pages[n - 1]!));
+    P.getDocument.mockReturnValue({ promise: Promise.resolve({ ...pdf, getPage }) });
+    await openDocumentData(pdfBuf(), 'a.pdf', '/d/a.pdf');
+    const s = useAppStore.getState();
+    expect(s.document, '취소했는데 문서가 열렸다').toBeNull();
+    expect(s.error).toBeNull();
+    expect(s.isParsing).toBe(false);
   });
 });
 

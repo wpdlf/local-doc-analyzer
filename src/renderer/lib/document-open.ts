@@ -94,7 +94,8 @@ async function loadExtractChain() {
     import('./extract/errors'),
   ]);
   return {
-    openZip: zip.openZip,
+    // QA36(High): 동기 openZip(fflate)이 아니라 양보 · 취소 · 작업 상한이 있는 openZipAsync 다 — zip.ts 참조.
+    openZipAsync: zip.openZipAsync,
     openCfb: cfb.openCfb,
     resolveExtractor: registry.resolveExtractor,
     toPdfDocument: normalize.toPdfDocument,
@@ -105,6 +106,8 @@ async function loadExtractChain() {
 /**
  * QA34(Low): isParsing=true 가 **그려질** 기회를 준다. 뒤따르는 zip 해제(fflate unzipSync,
  * 최대 300MB)는 동기라 이 양보 없이 들어가면 스피너·취소 버튼이 한 프레임도 그려지지 않는다.
+ * (QA36 이후 zip 해제는 openZipAsync 가 40ms 조각마다 스스로 양보하지만, CFB 열기는 여전히 동기이고
+ * 첫 조각 전에 스피너가 한 번 그려져야 하는 것은 같다 — 이 양보는 그대로 둔다.)
  * rAF→setTimeout 은 "다음 프레임이 그려진 뒤"를 보장하고, 창이 가려져 rAF 가 멈춘 경우(IPC 로
  * 들어온 파일 열기 — 최소화 상태에서도 온다)를 위해 짧은 타이머로 상한을 둔다.
  */
@@ -143,16 +146,24 @@ async function openContainerDocument(
     // 이미지 분석이 꺼져 있으면 zip 의 그림 파트는 풀지 않는다(QA34). CFB 는 bytes() 를 부를 때만 읽으므로
     // 거를 것이 없다 — 추출기가 extractImages=false 면 그림 스트림을 아예 읽지 않는다.
     const isCfb = hasCfbMagic(new Uint8Array(data, 0, Math.min(data.byteLength, 8)));
+    // QA36(High): zip 해제는 조각마다 양보하고 이 signal 로 해제 도중에도 멈춘다(ABORTED 는 아래 catch 가 그대로 올린다).
     const index = isCfb
       ? chain.openCfb(data)
-      : chain.openZip(data, opts.extractImages ? undefined : { filter: isNotMediaPart });
+      : await chain.openZipAsync(data, {
+        signal: opts.signal,
+        ...(opts.extractImages ? {} : { filter: isNotMediaPart }),
+      });
     throwIfAborted(opts.signal);
     extractor = chain.resolveExtractor(index, isCfb ? 'cfb' : 'zip');
     if (!extractor) {
-      // HWP 가 아닌 CFB 는 암호 걸린 OOXML 이다(MS-OFFCRYPTO 는 zip 을 CFB 로 감싼다) — v1.11.0 까지와 같은 안내.
-      return isCfb
-        ? chain.extractFail('DOC_ENCRYPTED', 'compound file without hwp header')
-        : chain.extractFail('DOC_UNSUPPORTED', 'no extractor matched', { list: SUPPORTED_LABEL });
+      // 암호 걸린 OOXML 은 MS-OFFCRYPTO 가 zip 을 CFB 로 감싼 것이다 — 그 표지인 EncryptionInfo · EncryptedPackage
+      // 스트림이 있을 때만 암호 안내를 한다. QA36(Low): 종전엔 HWP 가 아닌 CFB 를 전부 암호로 안내해, Word 97 · Excel 97
+      // 파일의 확장자만 바꾼 경우에도 "암호를 해제하라" 고 했다. 나머지 CFB 는 모르는 zip 과 같은 미지원 안내다.
+      // CFB 디렉터리 이름 비교는 대소문자를 가리지 않는다(MS-CFB 2.6.4).
+      if (isCfb && index.names().some((n) => /^(encryptioninfo|encryptedpackage)$/i.test(n))) {
+        return chain.extractFail('DOC_ENCRYPTED', 'encrypted ooxml (MS-OFFCRYPTO)');
+      }
+      return chain.extractFail('DOC_UNSUPPORTED', 'no extractor matched', { list: SUPPORTED_LABEL });
     }
     const extracted = await extractor.extract(index, {
       extractImages: opts.extractImages,
@@ -369,13 +380,15 @@ export async function openDocumentData(
     if (!extractImagesEnabled) doc.imagesSkipped = true;
     // abort-replace 로 우리가 초과(supersede)된 경우, 성공한 파싱 결과를 store 에 반영하지 않는다.
     // 그렇지 않으면 오래된 문서가 새 문서를 덮어쓰는 경쟁 조건이 발생.
-    if (activeParseController !== controller) return;
+    // QA36(Low): 사용자 취소(cancelDocumentParse)도 같다 — 파서 · 추출기가 마지막 단위를 끝낸 뒤라 signal 을
+    // 다시 보지 않고 정상 반환하면, supersede 만 보던 종전 코드는 취소한 문서를 그대로 열었다.
+    if (activeParseController !== controller || controller.signal.aborted) return;
     // multi-doc Phase 1: 새 문서로 교체하기 전에 이전 문서의 미저장 tail 을 flush.
     // 자동 영속화는 1.5s 디바운스라, 로드 직후 다른 문서로 갈아타면(연속 드롭/빠른 탭 작업)
     // 이전 세션이 디스크에 없어 탭 전환 fallback·최근 문서 복원이 실패했다.
     if (useAppStore.getState().document) {
       try { await persistCurrentSession(); } catch { /* best-effort */ }
-      if (activeParseController !== controller) return; // flush 중 supersede 재확인
+      if (activeParseController !== controller || controller.signal.aborted) return; // flush 중 supersede · 취소 재확인
     }
     // 새 문서로 교체되므로 이전 문서의 요약/Q&A/진행률 상태를 모두 초기화
     // (드롭/Ctrl+O로 덮어쓸 때 이전 문서의 summaryStream·qaMessages가 새 문서의 헤더와

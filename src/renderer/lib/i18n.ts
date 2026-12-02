@@ -247,6 +247,12 @@ export const _translations = {
   'uploader.ocrFail': { ko: 'OCR로도 텍스트를 추출할 수 없습니다. PDF 품질을 확인해주세요.', en: 'Text could not be extracted even with OCR. Please check the PDF quality.' },
   // QA30(A-F4): 401 은 "OCR 실패" 가 아니라 키 문제다 — per-page catch 가 삼키던 것을 표면화.
   'uploader.ocrAuthFail': { ko: 'API 키가 유효하지 않아 OCR을 진행할 수 없습니다. 설정에서 API 키를 확인해주세요.', en: 'OCR could not run because the API key is not valid. Please check your API key in Settings.' },
+  // QA36: 선택한 모델이 이미지를 못 읽고(gemma3 등) 설치된 Vision 모델도 없을 때 — main 이 code VISION_MODEL_MISSING
+  // 만 싣는다. 종전에는 페이지 실패로 삼켜져 "PDF 품질을 확인해주세요" 가 떴다(원인은 모델이다).
+  'uploader.ocrVisionModelMissing': {
+    ko: '스캔 PDF 를 읽으려면 이미지를 읽을 수 있는 Vision 모델이 필요합니다. 설정에서 모델을 gemma4:e2b 로 바꾸거나 llava 를 설치(ollama pull llava)한 뒤 다시 열어주세요.',
+    en: 'Reading a scanned PDF requires a Vision model that can read images. Switch the model to gemma4:e2b in Settings, or install llava (ollama pull llava), then reopen the document.',
+  },
   'uploader.cancelParse': { ko: '문서 처리 취소', en: 'Cancel document processing' },
   'uploader.cancelBtn': { ko: '■ 취소', en: '■ Cancel' },
   'uploader.ocrProgress': { ko: '스캔 PDF 텍스트 인식 중...', en: 'Recognizing scanned PDF text...' },
