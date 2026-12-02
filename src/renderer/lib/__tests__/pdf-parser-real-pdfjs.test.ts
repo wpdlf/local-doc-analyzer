@@ -137,3 +137,29 @@ describe('진짜 pdfjs — 여러 쪽이 함께 쓰는 그림(QA36)', () => {
     expect(out.imageBudgetExceeded).toBeUndefined();
   }, 60_000);
 });
+
+describe('진짜 pdfjs — 텍스트가 있는 쪽의 쪽 전체 그림(QA36)', () => {
+  it('검색 가능한 스캔 쪽(쪽 전체 사진 + 글자 층)의 사진은 빼고, 글자 없는 스캔 쪽 · 작은 도표는 남긴다', async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const W = 595;
+    const H = 842;
+    // 1쪽: 검색 가능한 스캔 — 쪽 전체 사진 위에 본문 글자 층.
+    const p1 = doc.addPage([W, H]);
+    p1.drawImage(await doc.embedPng(png(31, 200)), { x: 0, y: 0, width: W, height: H });
+    p1.drawText((BODY + BODY + BODY).trim(), { x: 40, y: 780, size: 10, font, maxWidth: 520, lineHeight: 12 });
+    // 2쪽: 글자 층이 없는 스캔 — 사진이 그 쪽 내용의 유일한 통로다.
+    const p2 = doc.addPage([W, H]);
+    p2.drawImage(await doc.embedPng(png(32, 180)), { x: 0, y: 0, width: W, height: H });
+    // 3쪽: 본문 + 여백 안의 도표.
+    const p3 = doc.addPage([W, H]);
+    p3.drawText((BODY + BODY + BODY).trim(), { x: 40, y: 780, size: 10, font, maxWidth: 520, lineHeight: 12 });
+    p3.drawImage(await doc.embedPng(png(33, 160)), { x: 60, y: 300, width: 300, height: 220 });
+
+    const bytes = await doc.save();
+    const { parsePdf } = await import('../pdf-parser');
+    const out = await parsePdf(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer, 'scan.pdf', '/scan.pdf');
+    expect(out.isOcr).toBeUndefined();
+    expect(out.images.map((im) => [im.pageIndex, im.width]).sort((a, b) => a[0]! - b[0]!)).toEqual([[1, 180], [2, 160]]);
+  }, 60_000);
+});

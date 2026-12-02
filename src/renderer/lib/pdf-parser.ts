@@ -442,6 +442,8 @@ export async function parsePdf(
         // ABORTED 는 상위 취소 흐름이 처리하므로 재throw.
         promises.push(
           pdf.getPage(i + 1).then(async (page) => {
+            // 텍스트는 그림 추출과 동시에 시작한다 — 그림 쪽이 "쪽을 덮는 그림" 을 만나면 이 결과를 기다린다(QA36).
+            const textPromise = page.getTextContent().then((tc) => assemblePageText(tc.items));
             // 이미지 추출 — 캡 검사를 Promise 진입 시점에 수행 (R28: 배치 동시성으로 캡이 우회되지 않도록)
             // 같은 배치의 다른 페이지 promise가 이미 캡을 채웠을 수 있으므로 await 진입 직전에 재확인.
             const imagePromise = (async (): Promise<PageImage[]> => {
@@ -459,14 +461,13 @@ export async function parsePdf(
                 return [];
               }
               try {
-                return await extractPageImages(page, i, imageBudget);
+                return await extractPageImages(page, i, imageBudget, textPromise);
               } catch {
                 return [];
               }
             })();
 
-            const textContent = await page.getTextContent();
-            pages[i] = assemblePageText(textContent.items);
+            pages[i] = await textPromise;
 
             const pageImages = await imagePromise;
             // 푸시 직전 잔여 슬롯 확인 — 다른 페이지 promise가 그동안 푸시했을 수 있으므로
@@ -994,6 +995,116 @@ interface ImageBudget {
 }
 
 /**
+ * "쪽을 덮는 그림" 판정 기준 — 그림이 쪽 상자 면적의 이 비율 이상을 덮는다.
+ *
+ * QA36(High): 텍스트 층이 있는 "검색 가능한 스캔" PDF 는 쪽마다 쪽 전체 사진 한 장 + 그 위에 깔린 (보이지 않는)
+ * 글자 층이다. 글자 층 덕분에 OCR 은 돌지 않는데, 쪽 사진은 크기 규칙(50px · 4M 픽셀)만 통과하면 Vision 대상이 돼
+ * 본문과 같은 내용의 "사진 설명" 을 최대 50회 클라우드 Vision 으로 보냈다 — 순수 비용이다.
+ *
+ * 0.8 의 근거: 여백 안에 놓인 그림은 이 값에 닿지 못한다 — A4 에 사방 2.5cm 여백이면 본문 영역 자체가 쪽의
+ * 약 64% 다. 쪽 전체 크기 그림(스캔 · 그림으로 내보낸 슬라이드 · 전면 배경)은 거의 1 이다. 판정은 연산자 목록의
+ * 변환 행렬로 그림이 실제로 그려지는 자리(단위 정사각형의 상)를 구해 쪽 상자(page.view)와 겹친 면적으로 한다 —
+ * 그림의 픽셀 수는 해상도일 뿐 쪽에서 차지하는 크기를 말해 주지 않는다.
+ */
+export const PAGE_COVER_RATIO = 0.8;
+
+/**
+ * "이미 텍스트가 추출된 쪽" 의 기준 — 공백을 뺀 글자 수.
+ *
+ * 0(글자 한 자라도)이면 안 된다: 스캔 문서에 쪽 번호 · 문서 번호 도장(Bates) · "대외비" 머리말만 글자로 찍힌 경우가
+ * 흔하고, 그 쪽의 실제 내용은 사진에만 있다. 문서 전체 글자가 OCR 임계(50자)를 넘으므로 OCR 도 돌지 않는다 —
+ * 여기서 사진까지 빼면 그 쪽 내용이 통째로 사라진다. 그런 도장 · 머리말은 몇십 자다. 스캐너가 붙인 글자 층은 한
+ * 쪽에 수백~수천 자다. 그 사이에 둔다 — 애매하면 남긴다(남기면 비용, 빼면 내용 손실이다).
+ */
+export const PAGE_COVER_MIN_TEXT_CHARS = 200;
+
+type Matrix = [number, number, number, number, number, number];
+
+/** pdfjs Util.transform 과 같다 — m 을 먼저 적용한 뒤 ctm. */
+function composeMatrix(ctm: Matrix, m: Matrix): Matrix {
+  return [
+    ctm[0] * m[0] + ctm[2] * m[1],
+    ctm[1] * m[0] + ctm[3] * m[1],
+    ctm[0] * m[2] + ctm[2] * m[3],
+    ctm[1] * m[2] + ctm[3] * m[3],
+    ctm[0] * m[4] + ctm[2] * m[5] + ctm[4],
+    ctm[1] * m[4] + ctm[3] * m[5] + ctm[5],
+  ];
+}
+
+function asMatrix(v: unknown): Matrix | null {
+  if (!v || typeof (v as ArrayLike<number>).length !== 'number' || (v as ArrayLike<number>).length !== 6) return null;
+  const m = Array.from(v as ArrayLike<number>);
+  return m.every((x) => typeof x === 'number' && Number.isFinite(x)) ? (m as Matrix) : null;
+}
+
+/**
+ * 연산자 목록의 그림 연산(paintImageXObject)마다 그 그림이 쪽 상자 면적에서 차지하는 비율(0~1) — 순수.
+ *
+ * pdfjs 의 화면 그리기(canvas.js)가 변환 행렬을 다루는 방식을 따른다: save/restore 로 쌓고 되돌리고, transform 은
+ * 곱하고, 폼 XObject 는 begin 에서 save + 폼 행렬, end 에서 restore. 그룹(beginGroup/endGroup)은 행렬을 바꾸지
+ * 않는다(폼 행렬은 뒤따르는 paintFormXObjectBegin 이 곱한다). 그림은 단위 정사각형을 현재 행렬로 옮긴 자리에
+ * 그려진다 — 그 상의 축 정렬 상자를 쪽 상자와 겹친 면적으로 잰다.
+ *
+ * 모르는 것은 0(= 쪽을 덮지 않는다 → 빼지 않는다)으로 둔다: 쪽 상자가 없거나, 주석(annotation) 안의 그림(주석은
+ * 쪽 기준 행렬을 새로 깐다) 등. 판정을 못 하면 종전대로 Vision 에 보낸다 — 빼는 쪽이 내용 손실이라 더 비싸다.
+ */
+export function imageCoverageByOp(
+  ops: { fnArray: ArrayLike<number>; argsArray: ArrayLike<unknown> },
+  codes: Partial<Record<
+    'save' | 'restore' | 'transform' | 'paintFormXObjectBegin' | 'paintFormXObjectEnd'
+    | 'beginGroup' | 'endGroup' | 'beginAnnotation' | 'endAnnotation' | 'paintImageXObject', number>>,
+  view: ArrayLike<number> | null | undefined,
+): Map<number, number> {
+  const out = new Map<number, number>();
+  const box = view && view.length === 4 ? Array.from(view) : null;
+  const vx0 = box ? Math.min(box[0]!, box[2]!) : 0;
+  const vx1 = box ? Math.max(box[0]!, box[2]!) : 0;
+  const vy0 = box ? Math.min(box[1]!, box[3]!) : 0;
+  const vy1 = box ? Math.max(box[1]!, box[3]!) : 0;
+  const viewArea = (vx1 - vx0) * (vy1 - vy0);
+  let ctm: Matrix = [1, 0, 0, 1, 0, 0];
+  const stack: Matrix[] = [];
+  let annotationDepth = 0;
+  for (let j = 0; j < ops.fnArray.length; j++) {
+    const fn = ops.fnArray[j];
+    const args = ops.argsArray[j] as unknown[] | undefined;
+    if (fn === codes.save || fn === codes.beginGroup) {
+      stack.push(ctm);
+    } else if (fn === codes.restore || fn === codes.endGroup || fn === codes.paintFormXObjectEnd) {
+      ctm = stack.pop() ?? ctm;
+    } else if (fn === codes.transform) {
+      const m = asMatrix(args);
+      if (m) ctm = composeMatrix(ctm, m);
+    } else if (fn === codes.paintFormXObjectBegin) {
+      stack.push(ctm);
+      const m = asMatrix(Array.isArray(args) ? args[0] : null);
+      if (m) ctm = composeMatrix(ctm, m);
+    } else if (fn === codes.beginAnnotation) {
+      stack.push(ctm);
+      annotationDepth++;
+    } else if (fn === codes.endAnnotation) {
+      ctm = stack.pop() ?? ctm;
+      annotationDepth = Math.max(0, annotationDepth - 1);
+    } else if (fn === codes.paintImageXObject) {
+      if (!box || viewArea <= 0 || annotationDepth > 0) { out.set(j, 0); continue; }
+      const [a, b, c, d, e, f] = ctm;
+      const xs = [e, a + e, c + e, a + c + e];
+      const ys = [f, b + f, d + f, b + d + f];
+      const ix = Math.max(0, Math.min(Math.max(...xs), vx1) - Math.max(Math.min(...xs), vx0));
+      const iy = Math.max(0, Math.min(Math.max(...ys), vy1) - Math.max(Math.min(...ys), vy0));
+      out.set(j, Math.min(1, (ix * iy) / viewArea));
+    }
+  }
+  return out;
+}
+
+/** 공백을 뺀 글자 수가 PAGE_COVER_MIN_TEXT_CHARS 이상인가 — "이미 텍스트가 추출된 쪽". */
+function hasSubstantialText(text: string): boolean {
+  return text.replace(/\s+/g, '').length >= PAGE_COVER_MIN_TEXT_CHARS;
+}
+
+/**
  * pdfjs 가 그림을 둔 저장소 — pdfjs 자신의 규칙(canvas.js getObject)과 같다: `g_` 로 시작하는 id 는 문서 공용
  * 저장소(commonObjs), 나머지는 쪽 저장소(objs).
  *
@@ -1010,6 +1121,11 @@ async function extractPageImages(
   pageIndex: number,
   /** 문서 전체 그림 예산 — 호출자(parsePdf)가 모든 쪽에 같은 객체를 넘긴다. */
   budget: ImageBudget,
+  /**
+   * 이 쪽의 조립된 텍스트. 쪽을 덮는 그림을 만났을 때만 기다린다 — 연산자 목록과 텍스트 추출은 종전처럼 동시에 돈다.
+   * 실패(reject)하면 이 함수도 실패한다 → 호출자가 이 쪽 그림을 [] 로 둔다(텍스트가 실패한 쪽은 어차피 빈 쪽이 된다).
+   */
+  pageText: Promise<string>,
 ): Promise<PageImage[]> {
   const { OPS } = await loadPdfjs(); // 메모이즈됨 — parsePdf 가 이미 로드해 즉시 반환
   // getOperatorList 는 pdfjs 내부 content stream 파싱을 수행 — 손상된 PDF 에서 hang 가능.
@@ -1038,6 +1154,9 @@ async function extractPageImages(
   }
   const ops = opsOrEmpty as Awaited<ReturnType<typeof page.getOperatorList>>;
   const images: PageImage[] = [];
+  // QA36(High): 그림마다 쪽 면적 대비 차지하는 비율 — 텍스트가 이미 있는 쪽의 쪽 전체 그림을 빼는 데 쓴다.
+  const coverage = imageCoverageByOp(ops, OPS, page.view);
+  let textAlreadyExtracted: boolean | null = null;
 
   for (let j = 0; j < ops.fnArray.length && images.length < MAX_IMAGES_PER_PAGE; j++) {
     if (ops.fnArray[j] !== OPS.paintImageXObject) continue;
@@ -1053,6 +1172,14 @@ async function extractPageImages(
     const imageName = args[0];
     // QA36: 이미 가져온 그림의 반복 참조는 건너뛴다 — 세지도 않는다(ImageBudget 참조).
     if (budget.seenObjIds.has(imageName)) continue;
+    // QA36(High): 텍스트가 이미 추출된 쪽의 "쪽을 덮는 그림"(검색 가능한 스캔의 쪽 사진)은 본문과 같은 내용이다 —
+    // 가져오지도, 세지도 않는다(예산 · 안내와 무관). 같은 그림이 텍스트 없는 쪽에도 나오면 거기서는 다시 판정한다
+    // (seenObjIds 에 넣지 않는다). 텍스트 층이 없는 쪽 — OCR 하는 문서 전체, 또는 본문 문서 속 스캔 쪽 — 의 쪽
+    // 그림은 종전대로 남긴다: 그 경로가 그 쪽의 도표 · 사진 설명을 얻는 유일한 길이다(의도된 설계).
+    if ((coverage.get(j) ?? 0) >= PAGE_COVER_RATIO) {
+      if (textAlreadyExtracted === null) textAlreadyExtracted = hasSubstantialText(await pageText);
+      if (textAlreadyExtracted) continue;
+    }
     const store = pdfjsObjectStore(page, imageName);
     if (!store) continue;
     // 여기서부터가 비싼 구간(objs.get → 디코딩 → 캔버스 → base64). 채택되든 거절되든 "본 것"으로

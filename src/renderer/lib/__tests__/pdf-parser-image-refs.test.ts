@@ -200,3 +200,114 @@ describe('QA36 — 검사 예산은 그림 참조마다 확인하고, 소진되�
     expect(doc.imageBudgetExceeded).toBe(true);
   });
 });
+
+// ─── QA36(High): 텍스트가 이미 추출된 쪽의 "쪽을 덮는 그림"(검색 가능한 스캔의 쪽 사진) ───
+
+const OPS_CODES = {
+  save: 10, restore: 11, transform: 12,
+  paintFormXObjectBegin: 74, paintFormXObjectEnd: 75,
+  beginGroup: 76, endGroup: 77, beginAnnotation: 80, endAnnotation: 81,
+  paintImageXObject: 85,
+};
+const A4 = [0, 0, 595, 842];
+type Op = [number, unknown[]];
+const save: Op = [10, []];
+const restore: Op = [11, []];
+const cm = (...m: number[]): Op => [12, m];
+const opList = (ops: Op[]) => ({ fnArray: ops.map(([fn]) => fn), argsArray: ops.map(([, a]) => a) });
+
+describe('imageCoverageByOp — 그림이 쪽 면적에서 차지하는 비율(순수)', () => {
+  it('쪽 크기로 늘린 그림은 1, 작은 도표는 그 면적 비율', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    const cov = imageCoverageByOp(opList([
+      save, cm(595, 0, 0, 842, 0, 0), paint('scan'), restore,
+      save, cm(200, 0, 0, 150, 50, 50), paint('fig'), restore,
+    ]), OPS_CODES, A4);
+    expect(cov.get(2)).toBeCloseTo(1, 5);
+    expect(cov.get(6)).toBeCloseTo((200 * 150) / (595 * 842), 5);
+  });
+
+  it('restore 뒤에는 변환이 되돌아간다 — 변환 없이 그린 그림은 1×1 단위 정사각형', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    const cov = imageCoverageByOp(opList([save, cm(595, 0, 0, 842, 0, 0), restore, paint('x')]), OPS_CODES, A4);
+    expect(cov.get(3)).toBeLessThan(0.001);
+  });
+
+  it('폼 XObject 의 행렬을 곱하고, 폼이 끝나면 되돌린다', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    const cov = imageCoverageByOp(opList([
+      [76, [{}]], [74, [[2, 0, 0, 2, 0, 0], [0, 0, 300, 421]]],
+      cm(297.5, 0, 0, 421, 0, 0), paint('in-form'),
+      [75, []], [77, [{}]],
+      cm(297.5, 0, 0, 421, 0, 0), paint('after-form'),
+    ]), OPS_CODES, A4);
+    expect(cov.get(3)).toBeCloseTo(1, 5);
+    expect(cov.get(7)).toBeCloseTo(0.25, 5);
+  });
+
+  it('90° 돌려 쪽을 채운 그림(가로로 스캔한 쪽)도 덮는다', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    const cov = imageCoverageByOp(opList([save, cm(0, 842, -595, 0, 595, 0), paint('rot'), restore]), OPS_CODES, A4);
+    expect(cov.get(2)).toBeCloseTo(1, 5);
+  });
+
+  it('쪽 밖으로 넘친 부분(재단 여백)은 세지 않는다 — 쪽 상자와 겹친 면적만', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    const cov = imageCoverageByOp(opList([save, cm(700, 0, 0, 1000, -50, -50), paint('bleed'), restore]), OPS_CODES, A4);
+    expect(cov.get(2)).toBeCloseTo(1, 5);
+  });
+
+  it('쪽 상자의 원점이 0 이 아니어도(CropBox) 그 상자 기준으로 잰다', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    const cov = imageCoverageByOp(opList([save, cm(595, 0, 0, 842, 100, 100), paint('x'), restore]), OPS_CODES, [100, 100, 695, 942]);
+    expect(cov.get(2)).toBeCloseTo(1, 5);
+  });
+
+  it('주석(annotation) 안의 그림은 판정하지 않는다(0) — 주석은 쪽 기준 좌표가 다르다', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    const cov = imageCoverageByOp(opList([
+      [80, ['a1', [0, 0, 595, 842], [1, 0, 0, 1, 0, 0], [595, 0, 0, 842, 0, 0], false]], paint('stamp'), [81, []],
+    ]), OPS_CODES, A4);
+    expect(cov.get(1)).toBe(0);
+  });
+
+  it('쪽 상자를 모르면 0 — 판정할 수 없으면 빼지 않는다', async () => {
+    const { imageCoverageByOp } = await import('../pdf-parser');
+    expect(imageCoverageByOp(opList([cm(595, 0, 0, 842, 0, 0), paint('x')]), OPS_CODES, undefined).get(1)).toBe(0);
+  });
+});
+
+describe('QA36 — 텍스트가 이미 추출된 쪽의 쪽 전체 그림은 Vision 대상에서 뺀다', () => {
+  const LONG_TEXT = '검색 가능한 스캔 문서의 본문입니다. 스캐너가 붙인 글자 층이 쪽 사진 위에 깔려 있어 텍스트가 이미 추출됩니다. '.repeat(5);
+  const scanPage = (text: string, k: number): FakePage => ({
+    view: A4,
+    text,
+    ops: [save, cm(595, 0, 0, 842, 0, 0), paint(`img_p${k}_scan`), restore],
+    local: { [`img_p${k}_scan`]: { kind: `scan-${k}`, width: 1240, height: 1754 } },
+  });
+
+  it('본문이 충분한 쪽의 쪽 전체 그림은 가져오지도 않는다', async () => {
+    const doc = await parse([scanPage(LONG_TEXT, 0), scanPage(LONG_TEXT, 1)]);
+    expect(doc.images).toEqual([]);
+    expect(fetches).toEqual([]);
+    expect(doc.imageBudgetExceeded).toBeUndefined();
+  });
+
+  it('같은 쪽의 작은 도표는 그대로 뽑는다', async () => {
+    const page = scanPage(LONG_TEXT, 0);
+    page.ops.push(save, cm(240, 0, 0, 180, 60, 60), paint('img_p0_fig'), restore);
+    page.local!.img_p0_fig = { kind: 'fig', width: 480, height: 360 };
+    const doc = await parse([page]);
+    expect(doc.images.map((i) => [i.width, i.height])).toEqual([[480, 360]]);
+  });
+
+  it('텍스트 층이 없는 쪽(문서의 다른 쪽에는 본문이 있다)의 쪽 그림은 남긴다 — 그 쪽 내용의 유일한 통로다', async () => {
+    const doc = await parse([scanPage(LONG_TEXT, 0), scanPage('', 1)]);
+    expect(doc.images.map((i) => i.pageIndex)).toEqual([1]);
+  });
+
+  it('쪽 번호 · 머리말 도장 정도의 짧은 글자만 있는 스캔 쪽은 남긴다 — 그 글자가 쪽 내용이 아니다', async () => {
+    const doc = await parse([scanPage(LONG_TEXT, 0), scanPage('CONFIDENTIAL  ACME-0001234  Page 2 of 30', 1)]);
+    expect(doc.images.map((i) => i.pageIndex)).toEqual([1]);
+  });
+});
