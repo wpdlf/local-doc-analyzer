@@ -400,10 +400,14 @@ async function analyzeDocumentImages(
     } finally {
       unregisterInFlight?.(preflightRequestId);
     }
-    if (preflightResult === null) {
+    if (preflightResult !== null) {
+      record(firstImg, preflightResult);
+    } else if (described.size === 0) {
+      // preflight 는 "이 Vision 이 아예 안 된다" 의 판정이다(→ 호출자가 텍스트 전용으로 강등).
       throw new Error(t('ai.imageAnalysisFail'));
     }
-    record(firstImg, preflightResult);
+    // 받아 둔 설명이 있으면 이 Vision 은 동작한다 — 빠진 그림 한 장의 실패로 보고 나머지를 계속한다.
+    // (재사용 전에는 preflight 가 늘 첫 장이라, 한 장만 실패하는 문서도 배치의 개별 실패로 흡수됐다.)
   }
 
   // R29 (v0.18.15): Provider-aware 동시성 — OCR 가 이미 채택한 패턴 (Ollama 3 / cloud 8)

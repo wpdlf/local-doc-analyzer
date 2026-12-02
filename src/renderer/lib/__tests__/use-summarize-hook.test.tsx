@@ -38,6 +38,8 @@ const M = vi.hoisted(() => ({
   // QA36(R-1): N 번째 이후의 Vision 호출은 null 을 돌려준다 — Stop 으로 끊긴 in-flight 호출(main 은
   // ABORTED 로 실패하고 AiClient.analyzeImage 는 그것을 null 로 뭉갠다)을 흉내 낸다.
   imageNullAfter: null as number | null,
+  // QA36(R-1): 이 호출 번호(1부터)의 Vision 은 null — 특정 그림 한 장만 실패하는 상황.
+  imageNullOn: [] as number[],
   // QA36(R-4): main 이 본문 뒤 안전 필터로 멈췄다고 알린 run(ai:done 의 blocked).
   blocked: false,
 }));
@@ -72,6 +74,7 @@ vi.mock('../ai-client', () => ({
       if (M.imageGate && M.imageCalls === 1) { await M.imageGate; }
       if (M.imageDelayMs > 0) { await new Promise((r) => setTimeout(r, M.imageDelayMs)); }
       if (M.imageNullAfter !== null && M.imageCalls > M.imageNullAfter) return null;
+      if (M.imageNullOn.includes(M.imageCalls)) return null;
       return M.imageResult;
     }
   },
@@ -122,6 +125,7 @@ beforeEach(() => {
   M.imageDelayMs = 0;
   M.throwAfterTokens = null;
   M.imageNullAfter = null;
+  M.imageNullOn = [];
   M.blocked = false;
   abortMock.mockClear();
   useAppStore.setState({
@@ -602,6 +606,32 @@ describe('useSummarize — 그림 설명 재사용 (QA36 R-1)', () => {
     // 첫 장(완주한 preflight)만 재사용하고 끊긴 다섯 장은 다시 보낸다.
     expect(M.imageCalls - afterStop).toBe(5);
     expect(countDesc(lastPrompt(), 'IMG_DESC'), '끊긴 그림이 설명 없이 요약됐다').toBe(6);
+  });
+
+  // 재사용의 부작용 가드: 빠진 그림만 보내면 그 첫 장이 preflight 가 된다. 종전 preflight 는 "Vision 이
+  // 아예 안 된다" 의 판정이라, 한 장만 늘 실패하는 문서에서 다음 run 이 그 한 장의 실패로 이미지 분석
+  // 전체를 버리고(받아 둔 5장 설명까지) 텍스트 전용으로 강등하면 수정 전보다 나빠진다.
+  it('받아 둔 설명이 있으면 빠진 그림 한 장의 실패로 이미지 분석 전체를 버리지 않는다', async () => {
+    useAppStore.setState({ settings: cloud(), document: sixImageDoc(), notice: null });
+    const { result } = renderHook(() => useSummarize());
+    M.imageNullOn = [4]; // run1: preflight(img0)=1, 배치 img1..img5 = 2..6 → img3 실패
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(6);
+    expect(countDesc(lastPrompt(), 'IMG_DESC')).toBe(5);
+    const v1 = useAppStore.getState().enrichedPageTextsVersion;
+
+    M.imageNullOn = [7]; // run2: 빠진 img3 만 다시 보내고(=preflight) 또 실패
+    useAppStore.setState({ summaryType: 'keywords' });
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(7);
+    expect(useAppStore.getState().notice, '그림 한 장의 실패로 이미지 분석 전체를 건너뛰었다').toBeNull();
+    expect(countDesc(lastPrompt(), 'IMG_DESC'), '받아 둔 설명을 버렸다').toBe(5);
+    expect(useAppStore.getState().enrichedPageTextsVersion).toBe(v1);
+
+    M.imageNullOn = []; // run3: 이번엔 성공 → 6장 모두
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(8);
+    expect(countDesc(lastPrompt(), 'IMG_DESC')).toBe(6);
   });
 
   it('문서를 닫으면 설명 캐시를 비운다 (다음 문서가 같은 id 여도 재사용하지 않는다)', async () => {
