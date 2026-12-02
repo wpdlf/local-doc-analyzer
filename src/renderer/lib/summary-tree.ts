@@ -208,12 +208,31 @@ function plainSectionTitle(text: string, index: number, lines: string[]): string
  */
 function plainLabel(body: string): { title: string; bare: boolean } | null {
   const text = body.replace(freshCitationRe(), '');
-  const at = text.search(/[:：]/);
+  const at = labelColonAt(text);
   if (at < 0) return null;
   const rest = text.slice(at + 1);
   if (text[at] === ':' && rest !== '' && !/^\s/.test(rest)) return null;
   const title = text.slice(0, at).trim();
+  // 라틴 글자 하나(`Q: …` · `A: …` · `x: …`)는 주제 이름이 아니다(QA36). 한글 · 한자 한 글자 용어(`열` · `일`)는 이름이다.
+  if (/^[A-Za-z]$/.test(title)) return null;
   return isPlainTitle(title) ? { title, bare: rest.trim() === '' } : null;
+}
+
+/**
+ * 라벨을 끊는 첫 쌍점의 자리. 없으면 -1.
+ * 인라인 코드(`` `timeout: 30s` ``) 안의 쌍점은 건너뛴다 — 종전에는 그 쌍점에서 끊어 백틱 하나가 남은 제목이 됐다(QA36).
+ * 짝이 없는 백틱은 코드의 시작이 아니다. 짝이 없으면 그 뒤에 백틱이 더 없으므로 다시 찾지 않는다(선형).
+ */
+function labelColonAt(text: string): number {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '`') {
+      const close = text.indexOf('`', i + 1);
+      if (close > 0) { i = close; continue; }
+    }
+    if (ch === ':' || ch === '：') return i;
+  }
+  return -1;
 }
 
 /**
@@ -332,12 +351,14 @@ function collectHeadings(lines: string[], respectFences: boolean, read: LineRead
   // QA28(B2-Low): 펜스 문자 종류·길이를 보지 않고 토글하면 ``` 블록 안의 `~~~` 줄에서 닫힌 것으로
   // 오판해 EOF 가 inFence=true 로 끝나고, dangling 폴백(펜스 무시 재수집)이 코드 내부 `#` 을 전부
   // 노드로 승격시킨다. math-normalize 와 같은 규칙(같은 문자·같은 길이 이상)으로 닫는다.
+  // QA36: 들여쓰기는 묻지 않는다 — 목록 항목 안의 펜스는 항목 본문만큼(`*   ` 아래면 4칸) 들여 쓴다. 3칸까지만 보면
+  // 그 펜스 속 YAML 의 `- name: Checkout` 이 라벨이 됐다. 4칸 들여 쓴 줄은 어차피 헤딩도 구획도 아니다.
   let fence: string | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line === undefined) continue;
     if (respectFences) {
-      const m = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+      const m = /^[ \t]*(`{3,}|~{3,})/.exec(line);
       if (fence) {
         if (m && m[1]!.startsWith(fence[0]!) && m[1]!.length >= fence.length) fence = null;
         continue;

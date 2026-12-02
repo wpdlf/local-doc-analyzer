@@ -473,6 +473,51 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
       expect(t[0]!.children).toEqual([]);
     });
 
+    // QA36: 쌍점이 인라인 코드 안에 있으면 라벨의 끝이 아니다 — 종전에는 `` `timeout `` 처럼 백틱 하나가 남은 제목이 됐다.
+    it('쌍점이 인라인 코드 안에만 있는 항목', () => {
+      const t = parseSummaryToTree(md(
+        'Main content:',
+        '*   `timeout: 30s` is the default for every call[p.1].',
+        '*   `retries: 2` applies to idempotent calls[p.2].',
+      ));
+      expect(titles(t)).toEqual(['Main content']);
+      expect(t[0]!.children).toEqual([]);
+    });
+
+    it('인라인 코드 뒤의 쌍점은 라벨의 끝이다', () => {
+      const t = parseSummaryToTree(md('Main content:', '*   `timeout: 30s`: The default for every call[p.1].', '*   `retries`: Two for idempotent calls[p.2].'));
+      expect(titles(t[0]!.children)).toEqual(['timeout: 30s', 'retries']);
+    });
+
+    // QA36: 묻고 답하기 꼴(`Q: …` · `A: …`)의 글자 하나는 주제가 아니다. 한글 · 한자 한 글자 용어(`열` · `일`)는 주제다.
+    it('라틴 글자 하나뿐인 앞부분(Q · A)', () => {
+      const t = parseSummaryToTree(md('FAQ:', '*   Q: How long can I borrow an e-book?', '*   A: For 21 days[p.5].'));
+      expect(titles(t)).toEqual(['FAQ']);
+      expect(t[0]!.children).toEqual([]);
+    });
+
+    it('한 글자 용어는 라벨이다 — 라틴 글자 하나만 뺀다', () => {
+      const t = parseSummaryToTree(md('용어:', '- 열: 온도 차이로 이동하는 에너지[p.1].', '- 일: 힘이 물체를 옮긴 양[p.2].'));
+      expect(titles(t[0]!.children)).toEqual(['열', '일']);
+    });
+
+    // QA36: `*   ` 목록 안에 4칸 들여 쓴 코드 펜스는 펜스다 — 종전에는 펜스로 보지 않아 YAML 의 `- name: Checkout` 이 라벨이 됐다.
+    it('목록 안에 들여 쓴 코드 펜스 속의 항목', () => {
+      const t = parseSummaryToTree(md(
+        'Main content:',
+        '*   Workflow setup:',
+        '    ```yaml',
+        '    - name: Checkout',
+        '      uses: actions/checkout@v4',
+        '    - name: Build',
+        '      run: npm ci',
+        '    ```',
+        '*   Rate limits: 120 requests per minute [p.3].',
+      ));
+      expect(titles(t[0]!.children)).toEqual(['Workflow setup', 'Rate limits']);
+      expect(t[0]!.children[0]!.children).toEqual([]);
+    });
+
     // 평문 항목들 사이에 쌍점이 든 문장이 하나 끼어 있으면 그것은 주제가 아니라 문장이다(표본: "Growth was attributed to three factors: …").
     it('형제 항목의 절반이 안 되면 본문이 딸린 라벨은 읽지 않는다', () => {
       const t = parseSummaryToTree(md(
