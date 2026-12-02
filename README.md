@@ -39,6 +39,8 @@ Most AI summarizers make you upload the file. This app runs the model on your ow
 
 Also included: a summary mind map, formulas typeset as formulas, custom summary templates, Markdown/PDF export, and a Korean/English UI — see [Key Features](#key-features).
 
+If the app is useful to you, please give it a ⭐ — it helps other people find it on GitHub.
+
 This document has two parts — **[User Guide](#user-guide)** (install · usage · troubleshooting) | **[Developer Guide](#developer-guide)** (tech stack · architecture · security design)
 
 ---
