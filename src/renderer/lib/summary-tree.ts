@@ -83,7 +83,7 @@ function isSpace(ch: string): boolean {
 
 /** 정규식 `.` 이 받지 않는 줄 끝 글자 — 줄은 `\n` 으로 이미 나눴으므로 나머지 셋. */
 function isLineBreak(ch: string): boolean {
-  return ch === '\r' || ch === ' ' || ch === ' ';
+  return ch === '\r' || ch === '\u2028' || ch === '\u2029';
 }
 
 /**
