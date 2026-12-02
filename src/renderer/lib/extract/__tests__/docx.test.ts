@@ -629,6 +629,25 @@ describe('docxExtractor — 런 안의 특수 요소', () => {
     expect(ex.units).toEqual(['☒ 동의']);
   });
 
+  // 런 안의 w:tab 은 탭 글자이고, pPr/w:tabs 안의 w:tab 은 탭 정지 정의다 — 로컬명이 같다(pPr 은 통째로 건너뛴다).
+  it('런 안의 w:tab 은 탭으로 옮기고, 단락 속성의 탭 정지 정의는 글자가 아니다', async () => {
+    const body =
+      `<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>` +
+      `<w:r><w:t>이름</w:t><w:tab/><w:t>값</w:t></w:r></w:p>`;
+    const ex = await unitsOf(body);
+    expect(ex.units).toEqual(['이름\t값']);
+  });
+
+  // 지운 글자는 w:delText 라 읽히지 않지만, 지운 런 안의 탭 · 줄바꿈은 같은 로컬명이라 건너뛰지 않으면 새어 나온다.
+  it('변경 추적으로 지운 자리(w:del)는 탭 · 줄바꿈까지 통째로 뺀다', async () => {
+    const body =
+      `<w:p><w:r><w:t>남김</w:t></w:r>` +
+      `<w:del w:id="1" w:author="a"><w:r><w:delText>지움</w:delText><w:tab/><w:br/></w:r></w:del>` +
+      `<w:r><w:t>끝</w:t></w:r></w:p>`;
+    const ex = await unitsOf(body);
+    expect(ex.units).toEqual(['남김끝']);
+  });
+
   it('w:moveFrom(옮겨진 원래 자리)은 빼고 w:moveTo 만 담는다', async () => {
     const body =
       `<w:p><w:moveFrom><w:r><w:t>옛자리</w:t></w:r></w:moveFrom><w:r><w:t>본문</w:t></w:r>` +

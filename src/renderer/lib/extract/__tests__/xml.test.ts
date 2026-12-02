@@ -138,4 +138,10 @@ describe('prefixedAttr', () => {
   it('접두사 속성이 없으면 null (무접두 속성으로 폴백하지 않는다)', () => {
     expect(prefixedAttr(el('<sldId id="256"/>'), 'id')).toBeNull();
   });
+
+  // 접두사 이름이 찾는 로컬명과 같은 네임스페이스 선언(xmlns:embed)은 "embed 라는 접두사 속성" 이 아니다.
+  it('xmlns: 선언은 접두사 속성으로 치지 않는다', () => {
+    expect(prefixedAttr(el(`<blip xmlns:embed="urn:e" xmlns:r="${R}" r:embed="rId1"/>`), 'embed')).toBe('rId1');
+    expect(prefixedAttr(el('<blip xmlns:embed="urn:e"/>'), 'embed')).toBeNull();
+  });
 });
