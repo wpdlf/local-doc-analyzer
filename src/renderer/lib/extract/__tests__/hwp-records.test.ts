@@ -220,20 +220,49 @@ describe('inflateBudgeted — 출력 0 인 블록 반복(QA36): 양보 · 취소
     expect(pace).toHaveBeenCalledTimes(3);
   });
 
-  it('push 한 번이 오래 걸리면 다음 청크를 줄인다 — 한 번의 동기 구간이 짧다', async () => {
+});
+
+// 청크 크기 조절 규칙. 처음에는 폭탄의 실제 push 시간(< 60ms)을 쟀는데 CI 의 커버리지 잡에서 65ms 로 흔들렸다 —
+// 정상 10~20ms · 한계 60ms · 고정 16KB 때 ~125ms 라 기기 속도가 바뀌면 양쪽이 다 겹친다. push 마다 가짜 시계를
+// 원하는 만큼 흘려 규칙 자체(빠르면 두 배 · 느리면 반 · 1KB 아래로는 안 내려감 · 16KB 위로는 안 올라감)를 본다.
+describe('inflateBudgeted — push 시간에 따른 청크 크기', () => {
+  /** push 하나가 `cost(len)` ms 걸린 것처럼 시계를 흘리고, 넣은 청크 크기들을 돌려준다(스트림 끝을 담은 마지막 것은 뺀다). */
+  async function chunkSizes(cost: (len: number) => number): Promise<number[]> {
+    let clock = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
     const original = Inflate.prototype.push;
-    const spans: number[] = [];
+    const sizes: number[] = [];
     const push = vi.spyOn(Inflate.prototype, 'push').mockImplementation(function (this: Inflate, chunk: Uint8Array, final?: boolean) {
-      const t0 = performance.now();
-      try { original.call(this, chunk, final); } finally { spans.push(performance.now() - t0); }
+      sizes.push(chunk.length);
+      original.call(this, chunk, final);
+      clock += cost(chunk.length);
     });
     try {
-      await failCode(inflateBudgeted(bomb, { remaining: 1e9, timeMs: 400 }));
-      // 고정 16KB 였을 때 이 폭탄의 push 하나는 ~125ms 였다.
-      expect(Math.max(...spans)).toBeLessThan(60);
+      const src = noise(200_000); // 무압축 블록 — 입력이 ~200KB 라 작은 청크로도 push 가 충분히 많다
+      expect(sameBytes(await inflateBudgeted(deflateSync(src, { level: 0 }), { remaining: 1e9, timeMs: 1e9 }), src)).toBe(true);
     } finally {
       push.mockRestore();
+      now.mockRestore();
     }
+    return sizes.slice(0, -1);
+  }
+
+  it('push 가 빠르면 1KB 에서 두 배씩 키워 INFLATE_CHUNK 에서 멈춘다', async () => {
+    const sizes = await chunkSizes(() => 1);
+    expect(sizes.slice(0, 5)).toEqual([1024, 2048, 4096, 8192, INFLATE_CHUNK]);
+    expect(sizes.slice(5).every((s) => s === INFLATE_CHUNK)).toBe(true);
+  });
+
+  it('push 가 느려지면 다음 청크를 반으로 줄인다 — 2KB 부터 느리면 1KB · 2KB 를 오간다', async () => {
+    const sizes = await chunkSizes((len) => (len >= 2048 ? 20 : 1));
+    expect(sizes.slice(0, 6)).toEqual([1024, 2048, 1024, 2048, 1024, 2048]);
+    expect(Math.max(...sizes)).toBe(2048);
+  });
+
+  it('계속 느려도 1KB 아래로는 줄이지 않는다', async () => {
+    const sizes = await chunkSizes(() => 20);
+    expect(sizes.length).toBeGreaterThan(50);
+    expect(sizes.every((s) => s === 1024)).toBe(true);
   });
 });
 
