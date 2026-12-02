@@ -148,17 +148,34 @@ const PAREN_LOOKBACK_CHARS = 300;
 // 보안(ReDoS): 길이 상한으로 여는 괄호 하나당 스캔을 200자에 묶는다(CITATION_REGEX 와 같은 방침).
 // `|`·개행·중첩 괄호를 빼므로 quote 확장과 여러 줄에 걸친 대괄호는 후보가 되지 않는다.
 const MULTI_CANDIDATE_RE = /\[([^[\]|\n]{1,200})\]/g;
-/** 나열 구분자(쉼표·세미콜론) 또는 범위 구분자(하이픈·대시·물결)가 하나라도 있는가. */
-const MULTI_HINT_RE = /[,;\-\u2013\u2014~\uFF5E\u301C]/;
+/**
+ * 나열 구분자(쉼표·세미콜론 · 전각 `、` `，` · `&` · `/` · 낱말 `및` `and`) 또는 범위 구분자(하이픈·대시·물결)가 하나라도 있는가.
+ * 싼 사전 판정일 뿐이다 — 전각 쉼표부터 `and` 까지는 PAGE_CONNECTOR_RE 가 쪽 번호 사이에서만 구분자로 읽는다.
+ */
+const MULTI_HINT_RE = /[,;\-\u2013\u2014~\uFF5E\u301C\u3001\uFF0C&/]|\s(?:및|and)\s/i;
 const PAGE_HINT_RE = /p\.\s*\d/i;
-/** 첫 조각의 끝에 붙은 쪽 표기 — `p.N` 또는 `p.N-M`. 그 앞은 문서명이다. */
-const PIECE_PAGE_TAIL_RE = /p\.\s*(\d{1,7})(?:\s*[-\u2013\u2014~\uFF5E\u301C]\s*(?:p\.\s*)?(\d{1,7}))?$/i;
+/** 첫 조각의 끝에 붙은 쪽 표기 — `p.N` 또는 `p.N-M`(`pp.` 도 받는다). 그 앞은 문서명이다. */
+const PIECE_PAGE_TAIL_RE = /p{1,2}\.\s*(\d{1,7})(?:\s*[-\u2013\u2014~\uFF5E\u301C]\s*(?:p{1,2}\.\s*)?(\d{1,7}))?$/i;
 /** 둘째 조각부터 — 쪽뿐이다. `p.` 는 생략할 수 있다(`[p.47, 48]` 의 `48`). 문서명은 올 수 없다. */
-const PIECE_LATER_RE = /^(?:p\.\s*)?(\d{1,7})(?:\s*[-\u2013\u2014~\uFF5E\u301C]\s*(?:p\.\s*)?(\d{1,7}))?$/i;
+const PIECE_LATER_RE = /^(?:p{1,2}\.\s*)?(\d{1,7})(?:\s*[-\u2013\u2014~\uFF5E\u301C]\s*(?:p{1,2}\.\s*)?(\d{1,7}))?$/i;
 /** 문서명 자리가 범위 구분자로 끝난다 = 문서명이 아니라 범위 표기의 일부다(`[3 - p.5, 7]` 의 "3 -"). */
 const NOT_A_DOC_NAME_RE = /[-\u2013\u2014~\uFF5E\u301C]$/;
-/** 문서명 자리에 든 쪽 표기(`p.2 and` 의 `p.2`). 낱말 속의 `p.`(`Chap.2`)는 쪽 표기가 아니다. */
-const PAGE_TOKEN_IN_DOC_RE = /(?:^|\s)p\.\s*\d/i;
+/** 문서명 자리에 든 쪽 표기(`p.2 참고` 의 `p.2` · `pp.2`). 낱말 속의 `p.`(`Chap.2` · `app.3`)는 쪽 표기가 아니다. */
+const PAGE_TOKEN_IN_DOC_RE = /(?:^|\s)p{1,2}\.\s*\d/i;
+/**
+ * 쪽 번호 사이의 나열 구분자(QA36) — 전각 쉼표 `、` `，` · `&` · `/` · 낱말 `및` `and`. 쉼표로 바꿔 쪼개기에 넘긴다.
+ * 바로 앞이 쪽 번호(숫자)이고 바로 뒤가 쪽(`p.` · 숫자)일 때만이며, 첫 쪽 표기 **뒤에서만** 찾는다 — 그 앞은 문서명이라
+ * `R&D` · `2024/03` · `第1、2章` 같은 글자를 건드리면 문서명이 쪼개진다. `또는` · `or` 는 나열이 아니라 그대로 둔다.
+ * 보안(ReDoS): 대괄호 안(200자 상한)에만 쓰고, 숫자 하나당 공백을 몇 번 되짚을 뿐이다.
+ */
+const PAGE_CONNECTOR_RE = /(\d)(?:\s*[\u3001\uFF0C&/]|\s+(?:및|and)(?=\s))\s*(?=(?:p{1,2}\.\s*)?\d)/gi;
+
+/** 첫 쪽 표기 뒤의 나열 구분자를 쉼표로 바꾼다. 쪽 표기가 없으면 그대로. */
+function normalizePageConnectors(inner: string): string {
+  const at = inner.search(PAGE_TOKEN_IN_DOC_RE);
+  if (at < 0) return inner;
+  return inner.slice(0, at) + inner.slice(at).replace(PAGE_CONNECTOR_RE, '$1,');
+}
 /**
  * 대괄호 바로 뒤가 마크다운 링크의 **주소 자리**인가 — `(주소)` · `(주소 "제목")` · `(<공백 든 주소>)` · `()`.
  * 그러면 대괄호는 링크(또는 `![…](…)` 그림)의 글자다.
@@ -176,7 +193,7 @@ const LINK_TAIL_RE = /\((?:<[^<>\n]{0,200}>|(?:[^\s()<>]|\([^\s()<>]{0,100}\)){0
 const MAX_DOC_LABEL_CHARS = 120;
 
 function expandBracket(inner: string): string | null {
-  const pieces = inner.split(/[,;]/);
+  const pieces = normalizePageConnectors(inner).split(/[,;]/);
   let multi = pieces.length > 1;
   let doc = '';
   const tokens: string[] = [];
@@ -204,7 +221,7 @@ function expandBracket(inner: string): string | null {
       let rest = piece;
       if (doc && piece.startsWith(doc)) {
         const tail = piece.slice(doc.length);
-        if (/^\s+p\./i.test(tail)) rest = tail.trimStart();
+        if (/^\s+p{1,2}\./i.test(tail)) rest = tail.trimStart();
       }
       const m = PIECE_LATER_RE.exec(rest);
       if (!m) return null;
