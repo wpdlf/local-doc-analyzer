@@ -76,14 +76,51 @@ interface RawHeading extends OutlineLine { line: number; }
 /** 한 줄을 구조 줄로 읽는다. 아니면 null. 문서 처음부터 순서대로 한 줄씩 불린다(뒤따르는 줄을 봐야 하는 판정을 위해 전체도 받는다). */
 type LineReader = (line: string, index: number, lines: string[]) => OutlineLine | null;
 
-/** ATX heading(`#`~`######`) 한 줄. */
+/** 정규식 `\s` 에 드는 한 글자. */
+function isSpace(ch: string): boolean {
+  return /\s/.test(ch);
+}
+
+/** 정규식 `.` 이 받지 않는 줄 끝 글자 — 줄은 `\n` 으로 이미 나눴으므로 나머지 셋. */
+function isLineBreak(ch: string): boolean {
+  return ch === '\r' || ch === ' ' || ch === ' ';
+}
+
+/**
+ * ATX heading(`#`~`######`) 한 줄.
+ * 닫는 `#` 시퀀스(예: `## 제목 ##`)도 허용, 제목만 캡처.
+ * QA18(A-LOW): 선행 공백 0~3칸 허용 — CommonMark 이 3칸까지 heading 으로 인정하므로,
+ * 불허하면 텍스트뷰엔 제목으로 렌더되는 줄이 마인드맵에서만 노드로 누락되고 그 본문이
+ * 앞 노드 섹션에 흡수돼 페이지 배지까지 어긋난다(4칸 이상은 코드블록이라 계속 제외).
+ *
+ * QA36: 종전에는 정규식 `/^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/` 였다. 게으른 제목이 한 글자 늘 때마다 꼬리
+ * `\s*#*\s*$` 가 남은 공백을 두 겹으로 되짚어, 제목 안의 공백 한 덩어리에 **삼차** 시간이었다(4천 칸에 9초).
+ * 판정은 그대로 두고 앞뒤에서 한 번씩 걷는다 — summary-tree.test 가 짧은 줄 전부를 종전 정규식과 대 본다.
+ */
 const readAtxHeading: LineReader = (line) => {
-  // 닫는 `#` 시퀀스(예: `## 제목 ##`)도 허용, 제목만 캡처.
-  // QA18(A-LOW): 선행 공백 0~3칸 허용 — CommonMark 이 3칸까지 heading 으로 인정하므로,
-  // 불허하면 텍스트뷰엔 제목으로 렌더되는 줄이 마인드맵에서만 노드로 누락되고 그 본문이
-  // 앞 노드 섹션에 흡수돼 페이지 배지까지 어긋난다(4칸 이상은 코드블록이라 계속 제외).
-  const h = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-  return h && h[1] && h[2] ? { level: h[1].length, title: h[2] } : null;
+  let pos = 0;
+  while (pos < line.length && line[pos] === ' ') pos++;
+  if (pos > 3) return null;
+  const hashes = pos;
+  while (pos < line.length && line[pos] === '#') pos++;
+  const level = pos - hashes;
+  if (level < 1 || level > 6) return null;
+  let start = pos; // 제목의 시작 — `#` 뒤의 공백(적어도 한 칸)을 건넌 자리
+  while (start < line.length && isSpace(line[start]!)) start++;
+  if (start === pos) return null;
+  if (start < line.length) {
+    // 닫는 꼬리(공백 · `#` · 공백)가 시작하는 자리를 뒤에서부터 찾는다. 제목은 그 앞까지, 적어도 한 글자.
+    let tail = line.length;
+    while (tail > pos && isSpace(line[tail - 1]!)) tail--;
+    while (tail > pos && line[tail - 1] === '#') tail--;
+    while (tail > pos && isSpace(line[tail - 1]!)) tail--;
+    const end = Math.max(start + 1, tail);
+    for (let i = start; i < end; i++) if (isLineBreak(line[i]!)) return null;
+    return { level, title: line.slice(start, end) };
+  }
+  // `#` 뒤가 공백뿐 — 종전 정규식은 첫 공백을 구분자로 남기고 줄 끝 글자가 아닌 마지막 공백 하나를 제목으로 삼았다.
+  for (let i = line.length - 1; i > pos; i--) if (!isLineBreak(line[i]!)) return { level, title: line[i]! };
+  return null;
 };
 
 /** 목록 항목 한 줄: 들여쓰기 · 표식(`-` `*` `+` `1.` `1)`) · 본문. */
@@ -102,9 +139,15 @@ function indentWidth(ws: string): number {
   return w;
 }
 
-/** 굵은 라벨에서 표시용 제목을 낸다 — 라벨 끝의 쌍점은 제목이 아니다(`**핵심 개념:**`). 남는 것이 없으면 빈 문자열(노드가 아니다). */
+/**
+ * 굵은 라벨에서 표시용 제목을 낸다 — 라벨 끝의 쌍점은 제목이 아니다(`**핵심 개념:**`). 남는 것이 없으면 빈 문자열(노드가 아니다).
+ * QA36: 꼬리는 뒤에서부터 걸어 뗀다. 종전 `/[\s:：]+$/` 는 공백 자리마다 공백 덩어리를 끝까지 훑어 이차였다
+ * (8만 칸 한 줄에 3.8초). v1.13.2 부터는 목록 밖의 모든 줄이 이것을 거친다.
+ */
 function labelTitle(raw: string): string {
-  return raw.replace(/[\s:：]+$/, '').trim();
+  let end = raw.length;
+  while (end > 0 && (isSpace(raw[end - 1]!) || raw[end - 1] === ':' || raw[end - 1] === '：')) end--;
+  return raw.slice(0, end).trim();
 }
 
 /**
@@ -147,10 +190,11 @@ function headsLongParagraph(lines: string[], index: number): boolean {
  */
 function plainSectionTitle(text: string, index: number, lines: string[]): string {
   if (/^[|>]/.test(text)) return ''; // 표의 행 · 인용문
-  const named = /[:：]$/.test(text);
-  if (!named && SENTENCE_END_RE.test(text)) return '';
+  // 길이 상한을 먼저 본다 — 목록 밖의 줄은 대부분 문단이라 여기서 끝난다(QA36).
   const title = labelTitle(text);
   if (!isPlainTitle(title)) return '';
+  const named = /[:：]$/.test(text);
+  if (!named && SENTENCE_END_RE.test(text)) return '';
   return listFollows(lines, index) || headsLongParagraph(lines, index) ? title : '';
 }
 

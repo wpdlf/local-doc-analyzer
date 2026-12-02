@@ -565,12 +565,55 @@ describe('굵게도 헤딩으로도 꾸미지 않은 요약 — 꾸밈 없는 �
     expect(titles(t[1]!.children)).toEqual(['Label']);
   });
 
+  // QA36: 긴 공백이 든 줄 하나가 이차 시간이었다 — 꼬리 다듬기(`/[\s:：]+$/`)가 공백 자리마다 공백을 끝까지 훑었다.
+  // v1.13.2 부터 모든 비목록 줄이 길이 검사보다 먼저 그것을 거쳐 8만 칸에 3.8초, 마인드맵을 보는 중이면 150ms 마다 재파싱이다.
   it('입력에 비례하는 시간에 끝난다', () => {
-    const big = Array.from({ length: 4000 }, (_, i) => (i % 5 === 0 ? `Section ${i}:` : `*   Label ${i}: ${'a'.repeat(60)}[p.${(i % 90) + 1}].`)).join('\n');
+    const big = Array.from({ length: 4000 }, (_, i) => (i % 5 === 0 ? `Section ${i}:` : `*   Label ${i}: ${'a'.repeat(60)}[p.${(i % 90) + 1}].`))
+      .concat(`Key concepts${' '.repeat(80000)}end`)
+      .join('\n');
     const t0 = performance.now();
     const t = parseSummaryToTree(big);
     expect(performance.now() - t0).toBeLessThan(1000);
     expect(t).toHaveLength(800);
     expect(t[0]!.children).toHaveLength(4);
+  });
+});
+
+// QA36: 꼬리를 정규식으로 다듬던 자리들이 긴 공백에서 이차(헤딩은 삼차) 시간이었다. 결과는 그대로여야 한다.
+describe('긴 공백이 든 한 줄 — 입력에 비례하는 시간에, 종전과 같은 트리로', () => {
+  const titles = (nodes: ReturnType<typeof parseSummaryToTree>): string[] => nodes.map((n) => n.title);
+
+  it.each([
+    ['꾸밈 없는 줄', `Key concepts${' '.repeat(80000)}end`, []],
+    ['공백과 탭이 번갈아 든 줄', `x${' \t'.repeat(50000)})`, []],
+    ['굵은 줄 안의 공백', `**Key${' '.repeat(80000)}concepts**`, ['Key concepts']],
+    ['굵은 라벨 안의 공백', `- **Key${' '.repeat(80000)}concepts**: body`, ['Key concepts']],
+    // 헤딩의 닫는 `#` 꼬리(`\s*#*\s*$`)는 공백 자리마다 두 번 되짚어 삼차였다 — 4천 칸에 9초.
+    ['헤딩 제목 안의 공백', `# a${' '.repeat(4000)}b`, ['a b']],
+    ['헤딩 끝의 긴 공백과 닫는 #', `# 제목${' '.repeat(80000)}##${' '.repeat(80000)}`, ['제목']],
+  ])('%s', (_name, line, expected) => {
+    const t0 = performance.now();
+    const t = parseSummaryToTree(line);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(titles(t)).toEqual(expected);
+  });
+
+  // 헤딩 판정을 정규식에서 앞뒤로 걷는 코드로 옮겼다 — 종전 정규식을 기준 삼아 짧은 줄을 전부 대 본다.
+  // 글자는 판정이 갈리는 종류 하나씩: 칸 공백(앞 들여쓰기는 이것만) · 탭(다른 공백) · `#` · 글자 · `\r`(공백이지만 `.` 이 받지 않는다).
+  it('헤딩 판정은 종전 정규식과 같다 — 7자 이하의 모든 줄', () => {
+    const OLD_ATX = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
+    const alphabet = [' ', '\t', '#', 'a', '\r'];
+    let lines = [''];
+    const mismatches: string[] = [];
+    for (let len = 0; len <= 7; len++) {
+      for (const line of lines) {
+        const m = OLD_ATX.exec(line);
+        const expected = m ? [{ level: m[1]!.length, title: m[2]!.replace(/\s+/g, ' ').trim() }] : [];
+        const actual = parseSummaryToTree(line).map((n) => ({ level: n.level, title: n.title }));
+        if (JSON.stringify(actual) !== JSON.stringify(expected) && mismatches.length < 5) mismatches.push(JSON.stringify(line));
+      }
+      if (len < 7) lines = lines.flatMap((l) => alphabet.map((c) => l + c));
+    }
+    expect(mismatches).toEqual([]);
   });
 });
