@@ -31,6 +31,8 @@ import {
   mapOllamaHttpError,
   parseVisionResponse,
   finalizeVisionResult,
+  OCR_MAX_CHARS,
+  OCR_MAX_OUTPUT_TOKENS,
 } from '../ai-service';
 import {
   resolveNumCtx, estimateTokens, numCtxTimeoutScale, __resetStickyNumCtxForTest,
@@ -231,12 +233,13 @@ describe('analyzeImage (callVision → httpPost)', () => {
    * **추정식이 바뀌면 이 창이 조용히 달라진다** — 2026-11-30 에 추정식을 갈아 끼울 때 이 값을
    * 지키는 테스트가 하나도 없었다.
    *  - 이미지 분석(num_predict 300): 서버 기본값과 같은 4096 에 앉는다(쓰지 않을 메모리를 안 잡는다).
-   *  - OCR(num_predict 2000): 이미지 + 출력이 4096 을 넘으므로 8192. 여기서 잘린 결과는 문서
-   *    텍스트로 세션에 굳는다.
+   *  - OCR(num_predict 8192 — QA36, 종전 2000 은 밀집 한국어 쪽을 3,000자에서 잘랐다): 이미지 + 출력이
+   *    12288 에 앉는다. 한국어 요약 기본 경로와 같은 버킷이라 sticky 창을 더 올리지 않는다.
+   *    여기서 잘린 결과는 문서 텍스트로 세션에 굳는다.
    */
   it.each([
     ['이미지 분석', analyzeImage, 300, 4096],
-    ['OCR', analyzeImageForOcr, 2000, 8192],
+    ['OCR', analyzeImageForOcr, 8192, 12288],
   ] as const)('ollama %s 요청은 num_predict %i · num_ctx %i 를 싣는다', async (_label, call, numPredict, numCtx) => {
     let sent: ReturnType<typeof makeReq> | null = null;
     M.httpRequest.mockImplementation((_opts: unknown, cb: (r: unknown) => void) => {
@@ -1280,6 +1283,68 @@ describe('QA30 A-F3: Vision/OCR 빈 응답·차단 감지', () => {
     expect(finalizeVisionResult({ text: '  ok  ', blockReason: null }, (x) => x)).toBe('  ok  ');
     // URL 만 있던 응답이 sanitize 로 비워지는 경우도 성공으로 새면 안 된다.
     expect(() => finalizeVisionResult({ text: 'https://x', blockReason: null }, () => '')).toThrow(/빈 응답/);
+  });
+});
+
+/**
+ * QA36(High): OCR 출력이 출력 상한(2000토큰)에서 잘려도 성공으로 저장됐다.
+ *
+ * 실측(QA36, gemma4:e2b, 합성 한국어 쪽 3,267자): `done_reason: length`, eval 2000, **3,035자에서 끊김**(2/2).
+ * 숫자 표는 ~2,300자에서 상한. 클라우드 max_tokens 2000 도 같은 자리에서 잘린다. 그런데 finalizeVisionResult 는
+ * 본문이 있으면 종료 사유와 무관하게 정상 반환해(과차단 방지) 잘린 쪽이 문서 텍스트로 세션에 굳었다 — 하류의 요약 ·
+ * RAG · 인용 전부가 그 위에서 돈다. 두 가지를 고친다: 예산을 OCR_MAX_CHARS 의 밀집 한국어를 담을 만큼으로, 그리고
+ * 그래도 상한에 걸리면 그 쪽 텍스트 끝에 잘림 표식(`[...]` — OCR_MAX_CHARS 초과와 같은 표식)을 남긴다.
+ */
+describe('QA36: OCR 출력 상한 — 예산과 잘림 표식', () => {
+  const OCR_BODY_SHAPES = [
+    ['ollama', false, (t: string, cut: boolean) => ({ response: t, done: true, done_reason: cut ? 'length' : 'stop' })],
+    ['claude', true, (t: string, cut: boolean) => ({ content: [{ type: 'text', text: t }], stop_reason: cut ? 'max_tokens' : 'end_turn' })],
+    ['openai', true, (t: string, cut: boolean) => ({ choices: [{ message: { content: t }, finish_reason: cut ? 'length' : 'stop' }] })],
+    ['gemini', true, (t: string, cut: boolean) => ({ candidates: [{ content: { parts: [{ text: t }] }, finishReason: cut ? 'MAX_TOKENS' : 'STOP' }] })],
+  ] as const;
+
+  it.each(OCR_BODY_SHAPES)('%s OCR 이 출력 상한에 걸리면 쪽 텍스트 끝에 잘림 표식이 남는다', async (provider, https, shape) => {
+    respond(https ? M.httpsRequest : M.httpRequest, 200, shape('제1절. 지역 교통공사는 보고 기간 동안 버스를 운행하였', true));
+    const text = await analyzeImageForOcr('iVBORimg', provider, 'm', 'http://localhost:11434', 'key');
+    expect(text.startsWith('제1절. 지역 교통공사는')).toBe(true);
+    expect(text.endsWith('\n\n[...]')).toBe(true);
+  });
+
+  it.each(OCR_BODY_SHAPES)('%s OCR 정상 종료에는 표식이 없다', async (provider, https, shape) => {
+    respond(https ? M.httpsRequest : M.httpRequest, 200, shape('제1절. 끝까지 추출된 쪽.', false));
+    expect(await analyzeImageForOcr('iVBORimg', provider, 'm', 'http://localhost:11434', 'key')).toBe('제1절. 끝까지 추출된 쪽.');
+  });
+
+  it('이미지 분석(300)은 의도된 짧은 상한이라 표식을 달지 않는다 — 종전 그대로', async () => {
+    respond(M.httpRequest, 200, { response: '차트는 증가 추세를 보인다', done: true, done_reason: 'length' });
+    expect(await analyzeImage('iVBORimg', 'ollama', 'llava', 'http://localhost:11434', undefined)).toBe('차트는 증가 추세를 보인다');
+  });
+
+  it.each([
+    ['claude', '"max_tokens":8192'],
+    ['openai', '"max_tokens":8192'],
+  ] as const)('%s OCR 요청의 출력 상한은 OCR 예산(8192)이다', async (provider, needle) => {
+    let sent: ReturnType<typeof makeReq> | null = null;
+    M.httpsRequest.mockImplementation((_o: unknown, cb: (r: unknown) => void) => {
+      const req = makeReq();
+      sent = req;
+      queueMicrotask(() => {
+        const res = makeRes({ statusCode: 200 });
+        cb(res);
+        const ok = provider === 'claude' ? { content: [{ text: 'ok' }] } : { choices: [{ message: { content: 'ok' } }] };
+        queueMicrotask(() => { res.emit('data', Buffer.from(JSON.stringify(ok))); res.emit('end'); });
+      });
+      return req;
+    });
+    await analyzeImageForOcr('iVBORimg', provider, 'm', 'x', 'key');
+    expect(String((sent as unknown as ReturnType<typeof makeReq>).write.mock.calls[0]![0])).toContain(needle);
+  });
+
+  it('OCR 출력 예산은 OCR_MAX_CHARS 의 밀집 한국어를 담고, 제공 모델의 가장 작은 출력 상한을 넘지 않는다', () => {
+    // 실측 gemma4:e2b 한국어 OCR: 2000토큰에 3,035자 = 1.52자/토큰. OCR_MAX_CHARS 를 다 담으려면 그만큼이 필요하다.
+    expect(OCR_MAX_OUTPUT_TOKENS * 1.52).toBeGreaterThanOrEqual(OCR_MAX_CHARS);
+    // 렌더러 모델 목록에서 출력 상한이 가장 작은 것은 Claude Haiku 3.5(8,192) — 넘기면 OCR 요청이 400 으로 거부된다.
+    expect(OCR_MAX_OUTPUT_TOKENS).toBeLessThanOrEqual(8192);
   });
 });
 

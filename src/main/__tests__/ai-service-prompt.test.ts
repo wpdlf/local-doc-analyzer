@@ -84,6 +84,16 @@ describe('sanitizeOcrResponse', () => {
     const out = sanitizeOcrResponse('a'.repeat(OCR_MAX_CHARS));
     expect(out).toBe('a'.repeat(OCR_MAX_CHARS));
   });
+
+  // QA36: 모델이 출력 상한에 걸려 끝난 쪽은 길이와 무관하게 잘린 것이다 — 같은 표식을 남긴다.
+  it('출력 상한에 걸린 쪽(truncated)은 끝에 같은 마커를 붙인다', () => {
+    expect(sanitizeOcrResponse('본문이 중간에서 끊', true)).toBe('본문이 중간에서 끊\n\n[...]');
+  });
+
+  it('문자 상한 초과와 출력 상한이 겹쳐도 마커는 하나다', () => {
+    const out = sanitizeOcrResponse('a'.repeat(OCR_MAX_CHARS + 10), true);
+    expect(out.match(/\[\.\.\.\]/g)).toHaveLength(1);
+  });
 });
 
 describe('checkEmbeddingAvailability (순수 모델 탐색)', () => {

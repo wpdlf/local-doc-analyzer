@@ -1335,8 +1335,18 @@ interface VisionConfig {
   prompt: string;
   maxTokens: number;
   timeoutMs: number;
-  sanitize: (text: string) => string;
+  /**
+   * @param truncated 모델이 **출력 상한**(num_predict · max_tokens)에 걸려 끝났는가(QA36). 잘린 사실을 결과에
+   *   남길지는 호출 종류가 정한다 — OCR 은 표식을 남기고, 이미지 분석은 의도된 짧은 상한이라 무시한다.
+   */
+  sanitize: (text: string, truncated: boolean) => string;
 }
+
+/**
+ * 프로바이더별 "출력 상한에 걸려 끝남" 종료 사유 — Ollama `length` · Claude `max_tokens` · OpenAI `length` ·
+ * Gemini `MAX_TOKENS`. 생성 스트림의 detectTruncation 과 같은 판정이다(QA36).
+ */
+const OUTPUT_LIMIT_STOP_REASONS = new Set(['length', 'max_tokens', 'MAX_TOKENS']);
 
 /** 비스트리밍 Vision 응답의 파싱 결과 — 본문과 종료 사유를 분리해 공통 후처리로 넘긴다. */
 interface VisionRaw {
@@ -1393,10 +1403,13 @@ export function parseVisionResponse(
  * sanitize 후 **공백만 남으면** 성공이 아니다. 사유가 있으면 BLOCKED(차단), 없으면
  * EMPTY_RESPONSE. 반대로 본문이 있으면 종료 사유가 비정상(max_tokens/length 등)이어도
  * 정상 반환한다 — 스트리밍이 `net.test.ts` 에서 고정한 "과차단 방지" 판단과 같은 규칙.
+ *
+ * QA36: 다만 출력 상한에 걸린 사실은 sanitize 에 알린다 — 스트리밍이 같은 경우 ai:done 에 `truncated` 를
+ * 싣는 것의 짝이다. 종전엔 그 사실이 여기서 사라져 잘린 OCR 쪽이 완전한 문서 텍스트로 세션에 굳었다.
  * @internal 테스트 노출용 export
  */
-export function finalizeVisionResult(raw: VisionRaw, sanitize: (t: string) => string): string {
-  const sanitized = sanitize(raw.text);
+export function finalizeVisionResult(raw: VisionRaw, sanitize: (t: string, truncated: boolean) => string): string {
+  const sanitized = sanitize(raw.text, raw.blockReason !== null && OUTPUT_LIMIT_STOP_REASONS.has(raw.blockReason));
   if (sanitized.trim()) return sanitized;
   if (raw.blockReason) {
     throw Object.assign(
@@ -1585,14 +1598,38 @@ const OCR_PROMPT = '이 이미지는 스캔된 문서의 한 페이지입니다.
  * config.maxTokens 가 전혀 전달되지 않는다 — 로컬 OCR 은 사실상 무제한이고, llava 류의 반복 루프
  * 출력은 이 문자 상한만이 막는다. num_predict 를 걸면 밀도 높은 페이지가 다시 조용히 잘리므로
  * (되돌리려던 결함) 걸지 않고, 이 상한을 유일한 방어선으로 둔다 — 초과 시 마커가 남으므로 무음이 아니다.
+ *
+ * ⚠️ QA36 정정: QA32 가 프로바이더 파리티로 Ollama 에도 `num_predict: 2000` 을 실었고, 위 QA23 이 경고한 그대로
+ * 됐다 — gemma4:e2b 가 합성 한국어 쪽 3,267자를 **3,035자에서** `done_reason: length` 로 끊었고(2/2), 숫자 표는
+ * ~2,300자에서 끊겼다. 클라우드 2000 도 같은 자리다. 그리고 본문이 있으면 정상 반환하는 규칙 때문에 잘린 쪽이
+ * 완전한 텍스트로 저장됐다. 이제 출력 예산은 `OCR_MAX_OUTPUT_TOKENS`(아래)이고, 그래도 상한에 걸리면 이 함수가
+ * 같은 마커를 붙인다(`truncated`). 이 문자 상한은 반복 루프 같은 병리적 응답의 방어선으로 남는다.
  */
 export const OCR_MAX_CHARS = 12000;
 
-export function sanitizeOcrResponse(text: string): string {
+/**
+ * OCR 한 쪽의 출력 예산(토큰) — Ollama `num_predict` · 클라우드 `max_tokens` 공통 (QA36).
+ *
+ * 하한: `OCR_MAX_CHARS` 의 **밀집 한국어**를 담아야 한다. 실측 gemma4:e2b 한국어 OCR 은 2000토큰에 3,035자
+ * (1.52자/토큰)라 12,000자에는 ~7,900토큰이 든다. 숫자 표는 그보다 촘촘하지만(~1.15자/토큰) 한 쪽이 그 길이까지
+ * 가는 일은 드물고, 가더라도 아래 표식이 남는다.
+ * 상한: 렌더러 모델 목록에서 출력 상한이 가장 작은 Claude Haiku 3.5 가 8,192 다 — 넘기면 요청이 400 으로 거부된다.
+ *
+ * Ollama 창과 한 쌍이다(QA33): callVision 이 이 값을 출력 예약으로 `resolveNumCtx` 에 넘기므로 OCR 은 12288 에
+ * 앉는다 — 한국어 요약 기본 경로와 같은 버킷이라 sticky 창(모델 단위)을 더 올리지 않는다. 감시 시간도 그 창에
+ * 비례해 늘어난다(90초 × 3). 바꾸면 `ai-service-net.test.ts` 의 OCR num_ctx 단언이 그 버킷을 다시 본다.
+ */
+export const OCR_MAX_OUTPUT_TOKENS = 8192;
+
+/** 잘림 표식 — 문자 상한 초과(폭주)와 출력 상한 도달(QA36)이 같은 것을 쓴다. */
+const OCR_TRUNCATION_MARKER = '\n\n[...]';
+
+export function sanitizeOcrResponse(text: string, truncated = false): string {
   const cleaned = text.replace(/https?:\/\/\S+/g, '');
-  return cleaned.length > OCR_MAX_CHARS
-    ? cleaned.slice(0, OCR_MAX_CHARS) + '\n\n[...]'
-    : cleaned;
+  if (cleaned.length > OCR_MAX_CHARS) return cleaned.slice(0, OCR_MAX_CHARS) + OCR_TRUNCATION_MARKER;
+  // QA36: 출력 상한에 걸린 쪽은 길이와 무관하게 끝이 잘린 것이다. 공백만 남은 응답은 그대로 둬 빈 응답 판정을 탄다.
+  if (truncated && cleaned.trim()) return cleaned.trimEnd() + OCR_TRUNCATION_MARKER;
+  return cleaned;
 }
 
 export async function analyzeImageForOcr(
@@ -1605,7 +1642,7 @@ export async function analyzeImageForOcr(
   signal?: AbortSignal,
 ): Promise<string> {
   return callVision(
-    { prompt: OCR_PROMPT, maxTokens: 2000, timeoutMs: 90000, sanitize: sanitizeOcrResponse },
+    { prompt: OCR_PROMPT, maxTokens: OCR_MAX_OUTPUT_TOKENS, timeoutMs: 90000, sanitize: sanitizeOcrResponse },
     imageBase64, provider, model, ollamaBaseUrl, apiKey, signal,
   );
 }
