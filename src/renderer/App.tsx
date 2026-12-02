@@ -182,7 +182,11 @@ export default function App() {
             if (!aborted) setOllamaStatus(partialStatus);
           } catch { /* 무시 */ }
           if (aborted) return;
-          const errorMsg = translateMainError(result, t('app.modelDownloadFailDefault'));
+          // QA36: mainerr.pullFailed 는 "모델 다운로드 실패: {detail}" 로 혼자 서는 문구다 — 아래 문구가 같은 접두를
+          // 이미 달므로 사유만 넣는다(통째로 넣으면 "모델 다운로드 실패: … — 모델 다운로드 실패: …").
+          const errorMsg = result.errorKey === 'pullFailed' && result.errorParams?.detail
+            ? result.errorParams.detail
+            : translateMainError(result, t('app.modelDownloadFailDefault'));
           const message = succeeded.length > 0
             ? t('app.modelDownloadFailPartial', { model, error: errorMsg, succeeded: succeeded.join(', ') })
             : t('app.modelDownloadFail', { model, error: errorMsg });

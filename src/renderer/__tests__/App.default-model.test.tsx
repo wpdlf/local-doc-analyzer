@@ -55,6 +55,7 @@ vi.stubGlobal('window', Object.assign(window, {
 import App from '../App';
 import { useAppStore } from '../lib/store';
 import { DEFAULT_SETTINGS } from '../types';
+import { t } from '../lib/i18n';
 
 /** 기동을 끝까지 흘려보낸다 — init 의 await 들과 설정 저장 디바운스(300ms). */
 async function boot(models: string[], saved: Record<string, unknown> = {}) {
@@ -125,6 +126,21 @@ describe('기동 시 기본 모델 — 기존 설치는 쓰던 모델을 그대�
     expect(useAppStore.getState().settings.provider).toBe('claude');
     expect(useAppStore.getState().settings.model).toBe(DEFAULT_SETTINGS.model);
     expect(settingsApi.set).not.toHaveBeenCalled();
+  });
+
+  // QA36: main 의 pullFailed 문구는 "모델 다운로드 실패: {detail}" 로 혼자 서는 문구다. 여기 배너 문구가 이미
+  // 같은 접두를 다는데 그것을 통째로 넣어 "모델 다운로드 실패: … — 모델 다운로드 실패: …" 가 기동마다 5초 떴다.
+  it('기본 모델 받기가 실패하면 "모델 다운로드 실패" 를 한 번만 적는다', async () => {
+    const detail = 'pull model manifest: file does not exist (exit code: 1)';
+    ollama.pullModel.mockResolvedValue({
+      success: false, error: `모델 다운로드 실패: ${detail}`, errorKey: 'pullFailed', errorParams: { detail },
+    } as { success: boolean });
+    await boot(['gemma3n:e4b', 'nomic-embed-text:latest']);
+    expect(pulled()).toEqual(['gemma4:e2b']);
+    const prefix = t('mainerr.pullFailed', { detail: '' }).trim();
+    const text = document.body.textContent ?? '';
+    expect(text).toContain(t('app.modelDownloadFail', { model: 'gemma4:e2b', error: detail }));
+    expect(text.split(prefix).length - 1).toBe(1);
   });
 
   it('설정을 읽지 못한 기동에서는 고정하지 않는다 — 스토어의 기본값은 사용자의 설정이 아니다', async () => {

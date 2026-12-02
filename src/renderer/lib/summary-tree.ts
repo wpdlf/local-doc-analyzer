@@ -76,14 +76,51 @@ interface RawHeading extends OutlineLine { line: number; }
 /** 한 줄을 구조 줄로 읽는다. 아니면 null. 문서 처음부터 순서대로 한 줄씩 불린다(뒤따르는 줄을 봐야 하는 판정을 위해 전체도 받는다). */
 type LineReader = (line: string, index: number, lines: string[]) => OutlineLine | null;
 
-/** ATX heading(`#`~`######`) 한 줄. */
+/** 정규식 `\s` 에 드는 한 글자. */
+function isSpace(ch: string): boolean {
+  return /\s/.test(ch);
+}
+
+/** 정규식 `.` 이 받지 않는 줄 끝 글자 — 줄은 `\n` 으로 이미 나눴으므로 나머지 셋. */
+function isLineBreak(ch: string): boolean {
+  return ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+/**
+ * ATX heading(`#`~`######`) 한 줄.
+ * 닫는 `#` 시퀀스(예: `## 제목 ##`)도 허용, 제목만 캡처.
+ * QA18(A-LOW): 선행 공백 0~3칸 허용 — CommonMark 이 3칸까지 heading 으로 인정하므로,
+ * 불허하면 텍스트뷰엔 제목으로 렌더되는 줄이 마인드맵에서만 노드로 누락되고 그 본문이
+ * 앞 노드 섹션에 흡수돼 페이지 배지까지 어긋난다(4칸 이상은 코드블록이라 계속 제외).
+ *
+ * QA36: 종전에는 정규식 `/^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/` 였다. 게으른 제목이 한 글자 늘 때마다 꼬리
+ * `\s*#*\s*$` 가 남은 공백을 두 겹으로 되짚어, 제목 안의 공백 한 덩어리에 **삼차** 시간이었다(4천 칸에 9초).
+ * 판정은 그대로 두고 앞뒤에서 한 번씩 걷는다 — summary-tree.test 가 짧은 줄 전부를 종전 정규식과 대 본다.
+ */
 const readAtxHeading: LineReader = (line) => {
-  // 닫는 `#` 시퀀스(예: `## 제목 ##`)도 허용, 제목만 캡처.
-  // QA18(A-LOW): 선행 공백 0~3칸 허용 — CommonMark 이 3칸까지 heading 으로 인정하므로,
-  // 불허하면 텍스트뷰엔 제목으로 렌더되는 줄이 마인드맵에서만 노드로 누락되고 그 본문이
-  // 앞 노드 섹션에 흡수돼 페이지 배지까지 어긋난다(4칸 이상은 코드블록이라 계속 제외).
-  const h = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
-  return h && h[1] && h[2] ? { level: h[1].length, title: h[2] } : null;
+  let pos = 0;
+  while (pos < line.length && line[pos] === ' ') pos++;
+  if (pos > 3) return null;
+  const hashes = pos;
+  while (pos < line.length && line[pos] === '#') pos++;
+  const level = pos - hashes;
+  if (level < 1 || level > 6) return null;
+  let start = pos; // 제목의 시작 — `#` 뒤의 공백(적어도 한 칸)을 건넌 자리
+  while (start < line.length && isSpace(line[start]!)) start++;
+  if (start === pos) return null;
+  if (start < line.length) {
+    // 닫는 꼬리(공백 · `#` · 공백)가 시작하는 자리를 뒤에서부터 찾는다. 제목은 그 앞까지, 적어도 한 글자.
+    let tail = line.length;
+    while (tail > pos && isSpace(line[tail - 1]!)) tail--;
+    while (tail > pos && line[tail - 1] === '#') tail--;
+    while (tail > pos && isSpace(line[tail - 1]!)) tail--;
+    const end = Math.max(start + 1, tail);
+    for (let i = start; i < end; i++) if (isLineBreak(line[i]!)) return null;
+    return { level, title: line.slice(start, end) };
+  }
+  // `#` 뒤가 공백뿐 — 종전 정규식은 첫 공백을 구분자로 남기고 줄 끝 글자가 아닌 마지막 공백 하나를 제목으로 삼았다.
+  for (let i = line.length - 1; i > pos; i--) if (!isLineBreak(line[i]!)) return { level, title: line[i]! };
+  return null;
 };
 
 /** 목록 항목 한 줄: 들여쓰기 · 표식(`-` `*` `+` `1.` `1)`) · 본문. */
@@ -102,9 +139,15 @@ function indentWidth(ws: string): number {
   return w;
 }
 
-/** 굵은 라벨에서 표시용 제목을 낸다 — 라벨 끝의 쌍점은 제목이 아니다(`**핵심 개념:**`). 남는 것이 없으면 빈 문자열(노드가 아니다). */
+/**
+ * 굵은 라벨에서 표시용 제목을 낸다 — 라벨 끝의 쌍점은 제목이 아니다(`**핵심 개념:**`). 남는 것이 없으면 빈 문자열(노드가 아니다).
+ * QA36: 꼬리는 뒤에서부터 걸어 뗀다. 종전 `/[\s:：]+$/` 는 공백 자리마다 공백 덩어리를 끝까지 훑어 이차였다
+ * (8만 칸 한 줄에 3.8초). v1.13.2 부터는 목록 밖의 모든 줄이 이것을 거친다.
+ */
 function labelTitle(raw: string): string {
-  return raw.replace(/[\s:：]+$/, '').trim();
+  let end = raw.length;
+  while (end > 0 && (isSpace(raw[end - 1]!) || raw[end - 1] === ':' || raw[end - 1] === '：')) end--;
+  return raw.slice(0, end).trim();
 }
 
 /**
@@ -147,10 +190,14 @@ function headsLongParagraph(lines: string[], index: number): boolean {
  */
 function plainSectionTitle(text: string, index: number, lines: string[]): string {
   if (/^[|>]/.test(text)) return ''; // 표의 행 · 인용문
-  const named = /[:：]$/.test(text);
-  if (!named && SENTENCE_END_RE.test(text)) return '';
+  // 대괄호로 감싼 줄 — 앱이 요약 끝에 붙이는 표식(`[알림 — …]` · `[... 이하 생략 — …]`)이다. 표식은 줄마다 이어져,
+  // 짧은 표식 아래에 긴 표식이 오면 "긴 문단의 머리" 로 읽혀 구획이 됐다(QA36).
+  if (text.startsWith('[') && text.endsWith(']')) return '';
+  // 길이 상한을 먼저 본다 — 목록 밖의 줄은 대부분 문단이라 여기서 끝난다(QA36).
   const title = labelTitle(text);
   if (!isPlainTitle(title)) return '';
+  const named = /[:：]$/.test(text);
+  if (!named && SENTENCE_END_RE.test(text)) return '';
   return listFollows(lines, index) || headsLongParagraph(lines, index) ? title : '';
 }
 
@@ -161,12 +208,31 @@ function plainSectionTitle(text: string, index: number, lines: string[]): string
  */
 function plainLabel(body: string): { title: string; bare: boolean } | null {
   const text = body.replace(freshCitationRe(), '');
-  const at = text.search(/[:：]/);
+  const at = labelColonAt(text);
   if (at < 0) return null;
   const rest = text.slice(at + 1);
   if (text[at] === ':' && rest !== '' && !/^\s/.test(rest)) return null;
   const title = text.slice(0, at).trim();
+  // 라틴 글자 하나(`Q: …` · `A: …` · `x: …`)는 주제 이름이 아니다(QA36). 한글 · 한자 한 글자 용어(`열` · `일`)는 이름이다.
+  if (/^[A-Za-z]$/.test(title)) return null;
   return isPlainTitle(title) ? { title, bare: rest.trim() === '' } : null;
+}
+
+/**
+ * 라벨을 끊는 첫 쌍점의 자리. 없으면 -1.
+ * 인라인 코드(`` `timeout: 30s` ``) 안의 쌍점은 건너뛴다 — 종전에는 그 쌍점에서 끊어 백틱 하나가 남은 제목이 됐다(QA36).
+ * 짝이 없는 백틱은 코드의 시작이 아니다. 짝이 없으면 그 뒤에 백틱이 더 없으므로 다시 찾지 않는다(선형).
+ */
+function labelColonAt(text: string): number {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '`') {
+      const close = text.indexOf('`', i + 1);
+      if (close > 0) { i = close; continue; }
+    }
+    if (ch === ':' || ch === '：') return i;
+  }
+  return -1;
 }
 
 /**
@@ -256,6 +322,25 @@ function dropPlainBesideBold(outline: RawHeading[]): RawHeading[] {
 }
 
 /**
+ * 굵은 라벨 목록 바로 위의 머리말(`다음은 문서의 핵심 내용입니다:` · `Here are the key points:`)을 버린다(QA36).
+ * 굵은 구획이 없으면 꾸밈 없는 구획 이름을 읽게 된 뒤(v1.13.2), 이 머리말이 굵은 라벨들을 전부 거느린 유일한 루트가 됐다
+ * (v1.13.1 은 라벨들이 루트였다). 대화체 제거(use-summarize)를 통과하는 머리말이 여럿이다.
+ *
+ * 꾸밈 없는 구획이 **하나뿐**이고, 읽는 범위(`from` 부터)의 첫 비어 있지 않은 줄이며, 굵은 라벨이 있을 때만 머리말로 본다.
+ *  - 하나뿐: 구획이 둘 이상이면 첫 줄도 나란한 구획 이름이다(`Key concepts:` · `Main content:`).
+ *  - 굵은 라벨: 라벨까지 꾸밈 없는 요약(영어 `Key concepts:` · `Term: …`)에서는 첫 줄도 구획 이름이다 — 그 트리는 그대로다.
+ * 버려도 잃는 것은 노드 하나다 — 그 아래 라벨들이 한 단계 올라와 v1.13.1 의 모양이 된다.
+ */
+function dropPreamble(outline: RawHeading[], lines: string[], from: number): RawHeading[] {
+  const sections = outline.filter((h) => h.role === 'section');
+  const first = sections[0];
+  if (sections.length !== 1 || !first?.plain) return outline;
+  if (!outline.some((h) => h.role === 'label' && !h.plain)) return outline;
+  for (let i = from; i < first.line; i++) if (lines[i]!.trim()) return outline;
+  return outline.filter((h) => h !== first);
+}
+
+/**
  * 코드펜스를 (선택적으로) 건너뛰며 구조 줄 수집. 어떤 줄이 구조 줄인지는 `read` 가 정한다.
  * respectFences=true 로 1차 수집하되 EOF 에서 펜스가 안 닫혔으면(danglingFence) 호출측이
  * respectFences=false 로 재수집한다(QA15 A/B-MED: 미닫힌 stray 펜스가 이후 모든 heading 을 삼켜
@@ -266,12 +351,14 @@ function collectHeadings(lines: string[], respectFences: boolean, read: LineRead
   // QA28(B2-Low): 펜스 문자 종류·길이를 보지 않고 토글하면 ``` 블록 안의 `~~~` 줄에서 닫힌 것으로
   // 오판해 EOF 가 inFence=true 로 끝나고, dangling 폴백(펜스 무시 재수집)이 코드 내부 `#` 을 전부
   // 노드로 승격시킨다. math-normalize 와 같은 규칙(같은 문자·같은 길이 이상)으로 닫는다.
+  // QA36: 들여쓰기는 묻지 않는다 — 목록 항목 안의 펜스는 항목 본문만큼(`*   ` 아래면 4칸) 들여 쓴다. 3칸까지만 보면
+  // 그 펜스 속 YAML 의 `- name: Checkout` 이 라벨이 됐다. 4칸 들여 쓴 줄은 어차피 헤딩도 구획도 아니다.
   let fence: string | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line === undefined) continue;
     if (respectFences) {
-      const m = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+      const m = /^[ \t]*(`{3,}|~{3,})/.exec(line);
       if (fence) {
         if (m && m[1]!.startsWith(fence[0]!) && m[1]!.length >= fence.length) fence = null;
         continue;
@@ -316,7 +403,8 @@ export function parseSummaryToTree(markdown: string): SummaryTreeNode[] {
     const only = atx[0];
     const read = collectOutline(lines, outlineReader);
     // 굵은 것이 있는지는 실제로 읽는 범위(제목 하나의 뒤쪽)에서만 따진다 — 앞쪽 파트별 요약의 꾸밈은 상관없다.
-    const outline = dropPlainBesideBold(only ? read.filter((b) => b.line > only.line) : read);
+    const from = only ? only.line + 1 : 0;
+    const outline = dropPreamble(dropPlainBesideBold(read.filter((b) => b.line >= from)), lines, from);
     heads = only ? [only, ...outline.map((b) => ({ ...b, level: only.level + b.level }))] : outline;
   }
   if (heads.length === 0) return [];

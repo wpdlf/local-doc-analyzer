@@ -531,6 +531,8 @@ export const _translations = {
   'setup.autoInstall': { ko: '아래 항목이 자동으로 설치됩니다:', en: 'The following will be installed automatically:' },
   'setup.start': { ko: '설정 시작', en: 'Start setup' },
   'setup.done': { ko: '모든 설정이 완료되었습니다!', en: 'Setup complete!' },
+  // QA36: 설정의 모델이 깔려 있지 않아 마법사가 설치된 기본 모델로 바꿨을 때(installedDefaultInsteadOf)
+  'setup.modelSwitched': { ko: "설정의 모델 '{from}' 이(가) 설치돼 있지 않아 '{to}' 로 바꿨습니다. 다른 모델은 설정에서 고를 수 있습니다.", en: "The model in your settings ('{from}') is not installed, so it was switched to '{to}'. You can pick another model in Settings." },
   'setup.otherProvider': { ko: '다른 AI Provider 사용', en: 'Use other AI Provider' },
   'setup.statusPending': { ko: '대기 중', en: 'pending' },
   'setup.statusRunning': { ko: '진행 중', en: 'in progress' },
@@ -561,6 +563,9 @@ export const _translations = {
   'setup.hint.notRunning': { ko: 'Ollama 서비스가 시작되지 않았습니다. PC 재시작 후 다시 시도하세요.', en: 'Ollama service failed to start. Restart PC and try again.' },
   'setup.hint.modelNotFound': { ko: '모델을 찾을 수 없습니다. 네트워크 연결 후 다시 시도하세요.', en: 'Model not found. Check network and try again.' },
   'setup.hint.pullFail': { ko: '모델 다운로드 실패. 디스크 공간(기본 구성 최소 5GB, 한국어 특화 모델 포함 시 약 10GB)과 네트워크를 확인하세요.', en: 'Model download failed. Check disk space (min 5GB for the default setup, ~10GB with the Korean-specialized model) and network.' },
+  // QA36: 받기가 오래된 Ollama 때문에 거절됐을 때(pullNeedsNewerOllama) — 다시 시도만으로는 풀리지 않는다.
+  'setup.hint.ollamaOutdated': { ko: 'ollama.com/download 에서 최신 Ollama 를 받아 설치한 뒤(받아 둔 모델은 그대로 남습니다) 다시 시도하세요.', en: 'Install the latest Ollama from ollama.com/download (models you already have are kept), then try again.' },
+  'setup.updateOllama': { ko: '최신 Ollama 받기', en: 'Get the latest Ollama' },
   'setup.downloadReady': { ko: '다운로드 준비 중...', en: 'Preparing download...' },
   // ─── main 프로세스 구조화 진행 이벤트 (R44: R43 후속 F3/F8) — translateMainProgress 가 매핑 ───
   'mainprog.downloadingInstaller': { ko: 'Ollama 인스톨러 다운로드 중...', en: 'Downloading the Ollama installer...' },
@@ -589,6 +594,8 @@ export const _translations = {
   'mainerr.pullInProgress': { ko: '다른 모델 다운로드가 이미 진행 중입니다. 완료 후 다시 시도해주세요.', en: 'Another model download is already in progress. Please try again after it finishes.' },
   'mainerr.pullTimeout': { ko: '모델 다운로드 타임아웃 (45분). 네트워크를 확인 후 다시 시도해주세요.', en: 'Model download timed out (45 min). Check your network and try again.' },
   'mainerr.pullFailed': { ko: '모델 다운로드 실패: {detail}', en: 'Model download failed: {detail}' },
+  // QA36: 오래된 Ollama 의 412 거절 — 처방이 디스크 · 네트워크가 아니라 Ollama 업데이트다(main 의 needsNewerOllama).
+  'mainerr.pullNeedsNewerOllama': { ko: '설치된 Ollama 가 오래되어 이 모델을 받을 수 없습니다. Ollama 를 최신 버전으로 업데이트한 뒤 다시 시도해주세요.', en: 'Your Ollama is too old to download this model. Update Ollama to the latest version, then try again.' },
   'mainerr.pullCancelled': { ko: '모델 다운로드가 취소되었습니다.', en: 'Model download was cancelled.' },
   // R45(R44 후속): install 계열 에러도 errorKey 이행 — 영어 UI 에 한국어 설치 에러가 남던 잔존 경로
   'mainerr.unsupportedOs': { ko: '지원하지 않는 운영체제입니다.', en: 'Unsupported operating system.' },

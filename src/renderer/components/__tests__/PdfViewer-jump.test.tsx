@@ -268,6 +268,39 @@ describe('PdfViewer 인용 점프 — 다시 맞추기를 그만두는 때', () 
 
     expect(roInstances.some((ro) => ro.elements.includes(list))).toBe(false);
   });
+
+  // QA36(변이 탐침): 위 두 테스트는 첫 점프가 **폴링 경로**(대상이 아직 안 그려짐)다. 이미 그려진 쪽으로 가는
+  // **즉시 경로**의 정리(`return () => release?.()`)를 지워도 통과했다 — 지우면 이전 대상의 유지가 살아남아
+  // 다른 쪽이 그려질 때 이전 대상으로 끌려가고, 뷰어를 닫은 뒤에도 쪽 목록을 계속 지켜본다.
+  describe('이미 그려진 쪽으로 점프할 때(즉시 경로)도 같다', () => {
+    it('다른 쪽으로 새로 점프하면 이전 대상으로는 더 이상 맞추지 않는다', async () => {
+      const { slots, rerender, bytes } = await jumpedWithPageAbovePending();
+      // 1쪽 · 3쪽은 이미 그려져 있다 — 아래 점프는 전부 즉시 경로다.
+      rerender(<PdfViewer pdfBytes={bytes} targetPage={1} onClose={vi.fn()} />);
+      await waitFor(() => expect(scrolled).toEqual([slots[2], slots[0]]));
+      rerender(<PdfViewer pdfBytes={bytes} targetPage={3} onClose={vi.fn()} />);
+      await waitFor(() => expect(scrolled).toEqual([slots[2], slots[0], slots[2]]));
+      rerender(<PdfViewer pdfBytes={bytes} targetPage={1} onClose={vi.fn()} />);
+      await waitFor(() => expect(scrolled).toEqual([slots[2], slots[0], slots[2], slots[0]]));
+
+      await paint(slots, 2); // 예전 대상(3쪽)은 밀리지만 지금 대상(1쪽)의 위치는 그대로다
+      notifyListResized(slots);
+
+      expect(scrolled).toEqual([slots[2], slots[0], slots[2], slots[0]]);
+    });
+
+    it('뷰어가 닫히면(언마운트) 쪽 목록을 더 이상 지켜보지 않는다', async () => {
+      const { slots, rerender, bytes, unmount } = await jumpedWithPageAbovePending();
+      rerender(<PdfViewer pdfBytes={bytes} targetPage={1} onClose={vi.fn()} />);
+      await waitFor(() => expect(scrolled).toEqual([slots[2], slots[0]]));
+      const list = slots[0]!.parentElement!;
+      expect(roInstances.some((ro) => ro.elements.includes(list))).toBe(true);
+
+      unmount();
+
+      expect(roInstances.some((ro) => ro.elements.includes(list))).toBe(false);
+    });
+  });
 });
 
 // 브라우저는 내용의 크기가 바뀌면 "보던 것이 제자리에 있도록" scrollTop 을 스스로 옮긴다(스크롤 앵커링).

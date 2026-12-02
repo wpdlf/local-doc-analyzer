@@ -864,12 +864,24 @@ describe('여러 쪽 인용 — 리뷰가 찾은 결함', () => {
     // 문서명으로 본 것이다. 2쪽은 문서명 속으로 사라지고 화면에는 닫힌 문서의 인용 둘이 뜬다. 이 수정이
     // 없애려던 바로 그 증상(`[p.2, p.27]` → 문서 "p.2," 의 27쪽)의 다른 모양이다.
     it('문서명 자리에 쪽 표기가 들어 있으면 문서명이 아니다', () => {
-      for (const s of ['[p.2 and p.5-7]', '[p.2 및 p.5, 7]', '[표 p.2 참고 p.5-7]', '[P.2 또는 p.5; p.9]']) {
+      for (const s of ['[표 p.2 참고 p.5-7]', '[P.2 또는 p.5; p.9]', '[pp.2 참고 p.5-7]']) {
         expect(expandMultiPageCitations(s), s).toBe(s);
       }
+      // QA36: `및` · `and` 는 나열 구분자로 읽는다 — 문서명이 아니라 쪽들이다(종전에는 풀지 않고 그대로 뒀다).
+      expect(expandMultiPageCitations('[p.2 and p.5-7]')).toBe('[p.2][p.5][p.7]');
+      expect(expandMultiPageCitations('[p.2 및 p.5, 7]')).toBe('[p.2][p.5][p.7]');
       // 낱말 속의 `p.` 는 쪽 표기가 아니다 — 이런 이름의 문서는 그대로 푼다.
       expect(expandMultiPageCitations('[Chap.2 notes p.3, 5]')).toBe('[Chap.2 notes p.3][Chap.2 notes p.5]');
       expect(expandMultiPageCitations('[Chap.2 p.3, 5]')).toBe('[Chap.2 p.3][Chap.2 p.5]');
+    });
+
+    // QA36(변이 탐침): 문서명과 쪽 표기 사이의 공백 요구를 지워도 통과했다. 지우면 낱말 끝의 `p.N` 을 쪽 표기로 읽어
+    // `[Chap.5, 6]` 이 문서 "Cha" 의 5 · 6쪽, `[Step.1-3]` 이 문서 "Ste" 의 인용 둘이 된다.
+    it('낱말 끝의 `p.N`(Chap.5 · Step.1 · Group.2)은 쪽 표기가 아니다 — 문서명과는 공백으로 떨어져 있어야 한다', () => {
+      for (const s of ['자세한 내용은 [Chap.5, 6] 참고', 'see [Step.1-3]', '[Group.2, 3]', '[Chap.5 및 6]']) {
+        expect(expandMultiPageCitations(s), s).toBe(s);
+        expect(parseCitations(s).filter((c) => c.type === 'citation'), s).toEqual([]);
+      }
     });
 
     it('문서명 자리가 범위 구분자로 끝나면 문서명이 아니다 (범위 표기의 일부다)', () => {
@@ -957,6 +969,85 @@ describe('여러 쪽 인용 — 리뷰가 찾은 결함', () => {
         expect(expandMultiPageCitations(s), s).toBe(s);
       }
     });
+  });
+});
+
+/**
+ * QA36: 쉼표 · 세미콜론 밖의 나열(`및` · `and` · `&` · `/` · 전각 `、` `，`)과 `pp.` 를 몰랐다. 대괄호에 공백이 있으면
+ * CITATION_REGEX 의 문서명 그룹이 앞 쪽 표기를 삼켜 "문서 'p.2 및' 의 5쪽" 이 됐고(닫힌 문서라 버튼이 비활성, 2쪽은 소실),
+ * 공백이 없으면(`[p.2、p.27]` · `[pp.3-5]`) 평문으로 남았다.
+ */
+describe('여러 쪽 인용 — 쉼표 · 세미콜론 밖의 나열과 pp. (QA36)', () => {
+  const cites = (text: string) => parseCitations(text)
+    .filter((s) => s.type === 'citation')
+    .map((s) => ({ page: s.page, docName: s.docName }));
+
+  it.each([
+    ['[p.2 및 p.5]', '[p.2][p.5]'],
+    ['[p.2 and p.5]', '[p.2][p.5]'],
+    ['[p.2 AND 5]', '[p.2][p.5]'],
+    ['[p.2 & p.5]', '[p.2][p.5]'],
+    ['[p.3 & 5]', '[p.3][p.5]'],
+    ['[p.2&p.5]', '[p.2][p.5]'],
+    ['[p.2 / p.5]', '[p.2][p.5]'],
+    ['[p.2/5]', '[p.2][p.5]'],
+    ['[p.2、 p.27]', '[p.2][p.27]'],
+    ['[p.2、p.27]', '[p.2][p.27]'],
+    ['[p.2， p.27]', '[p.2][p.27]'],
+    ['[p.2，p.27]', '[p.2][p.27]'],
+    ['[pp.3-5]', '[p.3][p.5]'],
+    ['[pp. 3, 5]', '[p.3][p.5]'],
+    ['[PP.3 and 9]', '[p.3][p.9]'],
+    ['[p.2, 5 및 9]', '[p.2][p.5][p.9]'],
+    ['[Beta.pdf p.2 및 5]', '[Beta.pdf p.2][Beta.pdf p.5]'],
+    ['[Beta.pdf pp.3-5]', '[Beta.pdf p.3][Beta.pdf p.5]'],
+  ])('%s → %s', (input, expected) => {
+    expect(expandMultiPageCitations(`근거${input}.`)).toBe(`근거${expected}.`);
+  });
+
+  it('모든 인용 프리미티브가 같은 뜻으로 읽는다', () => {
+    expect(cites('근거[p.2 및 p.5].')).toEqual([{ page: 2, docName: undefined }, { page: 5, docName: undefined }]);
+    expect(cites('근거[Beta.pdf p.2 & 5].')).toEqual([{ page: 2, docName: 'Beta.pdf' }, { page: 5, docName: 'Beta.pdf' }]);
+    expect(stripCitations('근거[p.2 / p.5].')).toBe('근거.');
+    // 컬렉션 답변의 맨 인용 제거(QA29) — "문서 'p.2 및'" 로 보여 살아남으면 안 된다.
+    expect(stripBareCitations('근거[p.2 및 p.5].')).toBe('근거.');
+    expect(qualifyBareCitations('근거[p.2、p.27].', 'Beta.pdf')).toBe('근거[Beta.pdf p.2][Beta.pdf p.27].');
+    expect(normalizeCitationPlacement('근거다.\n- [pp.3-5]')).toBe('근거다[p.3][p.5].');
+  });
+
+  it('문서명 속의 같은 글자는 나열이 아니다 — 첫 쪽 표기 앞은 건드리지 않는다', () => {
+    expect(expandMultiPageCitations('[R&D 2023&2024.pdf p.3, 5]')).toBe('[R&D 2023&2024.pdf p.3][R&D 2023&2024.pdf p.5]');
+    expect(expandMultiPageCitations('[2024/03 보고서.pdf p.3 / 5]')).toBe('[2024/03 보고서.pdf p.3][2024/03 보고서.pdf p.5]');
+    expect(expandMultiPageCitations('[第1、2章.pdf p.3， 5]')).toBe('[第1、2章.pdf p.3][第1、2章.pdf p.5]');
+    expect(expandMultiPageCitations('[Pride and Prejudice.pdf p.3 and 5]')).toBe('[Pride and Prejudice.pdf p.3][Pride and Prejudice.pdf p.5]');
+    // 쪽 표기 뒤라도 문서명이 이어지는 꼴(파일명 하나)은 종전처럼 풀지 않는다.
+    expect(expandMultiPageCitations('[기출 p.3 & p.4.pdf p.7]')).toBe('[기출 p.3 & p.4.pdf p.7]');
+  });
+
+  it('인용이 아닌 대괄호 · 단일 인용 · 낱말 속 pp. 는 그대로다', () => {
+    for (const s of ['[R&D.pdf p.5]', '[1 & 2]', '[a/b]', '[x and y]', '[3/4 박자]', '[app.3, 5]', '[pp.5]', '[Q1&Q2 p.5]', '[p.2 or p.5]']) {
+      expect(expandMultiPageCitations(s), s).toBe(s);
+    }
+  });
+
+  it('멱등이다', () => {
+    const once = expandMultiPageCitations('A[p.2 및 p.5] B[Beta.pdf pp.3-5] C[p.2、p.27] D[R&D 2023&2024.pdf p.3 & 5]');
+    expect(expandMultiPageCitations(once)).toBe(once);
+    expect(normalizeCitationPlacement(normalizeCitationPlacement(once))).toBe(normalizeCitationPlacement(once));
+  });
+
+  it('입력에 비례하는 시간에 끝난다', () => {
+    const fast = (input: string) => {
+      const t0 = Date.now();
+      expandMultiPageCitations(input);
+      parseCitations(input);
+      expect(Date.now() - t0, input.slice(0, 30)).toBeLessThan(2000);
+    };
+    fast('[p.1 및 '.repeat(15000));
+    fast('[p.1' + ' and 2'.repeat(20000) + ']');
+    fast(('[p.1' + ' & 2'.repeat(45) + ']').repeat(500));
+    fast(('[pp.1、' + ' '.repeat(190) + ']').repeat(500));
+    fast('[p.1' + ' '.repeat(100000) + '/ 2]');
   });
 });
 
