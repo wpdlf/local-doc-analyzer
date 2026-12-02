@@ -8,6 +8,7 @@ import { buildCfb } from '../../../../../test/fixtures/cfb-builder';
 import {
   buildHwp, para, table, cell, textBox, picture, groupedPicture, equation, ctrl, serialize, toArrayBuffer, T, type HwpSpec,
 } from '../../../../../test/fixtures/hwp-builder';
+import { emptyBlockBomb } from './helpers/deflate-bomb';
 
 const FIT = vi.fn(async (b: Uint8Array) => ({ base64: `b${b[0]}`, width: 100, height: 100, mimeType: 'image/jpeg' as const }));
 const x = createHwpExtractor({ fitImage: FIT });
@@ -293,6 +294,42 @@ describe('거절 · 손상 · 상한', () => {
     expect(await failCode(small.extract(indexOf(spec), { extractImages: true }))).toBe('DOC_TOO_LARGE');
     // 그림을 싣지 않으면 읽지 않으므로 같은 상한 안이다
     await expect(small.extract(indexOf(spec), { extractImages: false })).resolves.toBeDefined();
+  });
+});
+
+describe('출력 0 인 deflate 블록 반복 (QA36)', () => {
+  // 유효한 deflate 지만 fflate 가 블록마다 표를 새로 만들어 1MB 에 9.9초 동기 정지였다 — 20ms 취소 타이머가 9896ms 에 실행.
+  const bomb = emptyBlockBomb(40_000); // ~1.1MB, fflate 로 ~9초 분량
+
+  it('구역이 폭탄이어도 렌더러를 잡지 않는다 — 20ms 취소가 곧바로 ABORTED', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const t0 = performance.now();
+    const code = await failCode(x.extract(indexOf({ sections: [[para('a')], [para('b')]], override: { 'BodyText/Section1': bomb } }), { extractImages: false, signal: ac.signal }));
+    expect(code).toBe('ABORTED');
+    expect(performance.now() - t0).toBeLessThan(600);
+  });
+
+  it('작업 시간 허용치를 넘으면 문서 전체 DOC_CORRUPT (구역 손상과 같은 취급)', async () => {
+    const t0 = performance.now();
+    expect(await failCode(extract({ sections: [[para('a')], [para('b')]], override: { 'BodyText/Section1': bomb } }))).toBe('DOC_CORRUPT');
+    expect(performance.now() - t0).toBeLessThan(4_000); // 기본 허용치 ~1초 — 끝까지 풀면 ~9초
+  });
+
+  it('그림 스트림이 폭탄이어도 취소가 먹는다', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const spec: HwpSpec = { bins: [{ id: 1, ext: 'jpg', bytes: new Uint8Array(64) }], override: { 'BinData/BIN0001.jpg': bomb }, sections: [[para(['a', picture(1)])]] };
+    const t0 = performance.now();
+    expect(await failCode(x.extract(indexOf(spec), { extractImages: true, signal: ac.signal }))).toBe('ABORTED');
+    expect(performance.now() - t0).toBeLessThan(600);
+  });
+
+  it('그림 스트림 폭탄은 허용치를 넘으면 그 그림만 건너뛴다 (본문은 낸다)', async () => {
+    const spec: HwpSpec = { bins: [{ id: 1, ext: 'jpg', bytes: new Uint8Array(64) }], override: { 'BinData/BIN0001.jpg': bomb }, sections: [[para(['a', picture(1)])]] };
+    const doc = await x.extract(indexOf(spec), { extractImages: true });
+    expect(doc.units).toEqual(['a']);
+    expect(doc.images).toEqual([]);
   });
 });
 

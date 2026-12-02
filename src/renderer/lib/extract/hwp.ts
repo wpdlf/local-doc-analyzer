@@ -16,7 +16,7 @@ import { collectImages, throwIfAborted, yieldToEventLoop } from './common';
 import { MAX_UNZIPPED_BYTES } from './zip';
 import {
   TAG, parseRecords, buildTree, inflateBudgeted, chargeRead, readParaText, ctrlIdAt, readUtf16, u16, u32,
-  type HwpRecord, type InflateBudget,
+  type HwpRecord, type InflateBudget, type Pace,
 } from './hwp-records';
 import { readDocInfo, type BinDataEntry } from './hwp-docinfo';
 import { readTable, followingParagraphs } from './hwp-table';
@@ -242,10 +242,30 @@ function sectionStreams(index: ContainerIndex): string[] {
     .sort((a, b) => Number(SECTION_STREAM.exec(a)![1]) - Number(SECTION_STREAM.exec(b)![1]));
 }
 
+/**
+ * 양보 간격(ms) — 압축 해제·표 처리 한 덩어리가 렌더러를 이보다 오래 잡지 않게 하고, 양보할 때마다 취소를 본다.
+ * QA36: 최상위 문단 200개마다만 양보해, 한 문단 안의 표 수백 개나 deflate 한 스트림이 수 초씩 잡았다.
+ */
+const PACE_MS = 50;
+
+/** 마지막 양보 뒤 PACE_MS 가 지났으면 양보하고 취소를 확인하는 Promise, 아니면 undefined. */
+function createPacer(signal: AbortSignal | undefined, now: () => number): Pace {
+  let last = now();
+  return () => {
+    if (now() - last < PACE_MS) return undefined;
+    return yieldToEventLoop().then(() => {
+      throwIfAborted(signal);
+      last = now();
+    });
+  };
+}
+
 export interface HwpExtractorDeps {
   fitImage?: ImageFitter;
   /** 압축 해제 누적 상한 — 테스트 전용 오버라이드(zip.ts maxUnzippedBytes 와 같은 관례). 기본 MAX_UNZIPPED_BYTES. */
   maxInflateBytes?: number;
+  /** 양보 간격을 재는 시계 — 테스트 전용 오버라이드(양보 지점을 결정적으로 본다). 기본 performance.now. */
+  now?: () => number;
 }
 
 export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
@@ -270,13 +290,14 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
       // 읽은 바이트(압축 여부와 무관)와 푼 바이트를 함께 센다 — 항목들이 한 섹터 체인을 나눠 가지는 읽기 증폭은 압축
       // 스트림에서도 생긴다(작은 deflate 뒤의 큰 꼬리는 풀지 않으므로 푼 바이트로는 잡히지 않는다).
       const budget: InflateBudget = { remaining: deps.maxInflateBytes ?? MAX_UNZIPPED_BYTES };
-      const decode = (raw: Uint8Array): Uint8Array => {
+      const pace = createPacer(opts.signal, deps.now ?? (() => performance.now()));
+      const decode = async (raw: Uint8Array): Promise<Uint8Array> => {
         chargeRead(raw, budget);
-        return compressed ? inflateBudgeted(raw, budget) : raw;
+        return compressed ? inflateBudgeted(raw, budget, pace) : raw;
       };
 
       const docInfoRaw = index.bytes('DocInfo') ?? extractFail('DOC_CORRUPT', 'DocInfo missing');
-      const docInfo = readDocInfo(parseRecords(decode(docInfoRaw), budget));
+      const docInfo = readDocInfo(parseRecords(await decode(docInfoRaw), budget));
 
       const sections = sectionStreams(index);
       if (sections.length === 0) {
@@ -299,7 +320,7 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
         const raw = index.bytes(path) ?? extractFail('DOC_CORRUPT', `${path} missing`);
         // 구역 하나라도 깨지면 여기서 던진다 — 일부만 조용히 빠진 문서를 내지 않는다(설계 H4).
         // 레코드 수도 같은 예산이다(RECORD_COST) — 크기 0 레코드로 메모리를 부풀리는 구역은 여기서 DOC_TOO_LARGE.
-        const paras = buildTree(parseRecords(decode(raw), budget)).filter((r) => r.tag === TAG.PARA_HEADER);
+        const paras = buildTree(parseRecords(await decode(raw), budget)).filter((r) => r.tag === TAG.PARA_HEADER);
         let firstInSection = si > 0;
         for (const para of paras) {
           processed += 1;
@@ -358,6 +379,9 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
         if (entry && path) inflateOf.set(path, entry.compress === 'yes' || (entry.compress === 'doc' && compressed));
         return { path, unitIndex: unitOfBlock[blockIndex] ?? 0 };
       });
+      // 읽기는 bytes()(동기)에서, 압축 해제는 fit 앞(비동기)에서 한다 — inflateBudgeted 가 양보·취소하려면 await 가
+      // 필요한데 collectImages 의 bytes() 는 동기다. 읽은 원본 → 스트림 이름을 기억해 fit 앞에서 푼다.
+      const streamOf = new WeakMap<Uint8Array, string>();
       const imageSource: ContainerIndex = {
         names: () => index.names(),
         has: (name) => index.has(name),
@@ -375,16 +399,25 @@ export function createHwpExtractor(deps: HwpExtractorDeps = {}): Extractor {
           if (!raw) return raw;
           // 그림도 같은 예산이다(읽은 바이트 + 푼 바이트) — DOC_TOO_LARGE 는 그림 하나 건너뛰기가 아니라 문서 전체 거절이다.
           chargeRead(raw, budget);
-          if (!inflateOf.get(name)) return raw;
-          try {
-            return inflateBudgeted(raw, budget);
-          } catch (err) {
-            if ((err as { code?: unknown }).code === 'DOC_TOO_LARGE') throw err;
-            return null; // 그림 하나가 깨졌으면 그 그림만 건너뛴다(설계 H4)
-          }
+          streamOf.set(raw, name);
+          return raw;
         },
       };
-      const { images, imageBudgetExceeded } = await collectImages(candidates, imageSource, fit, opts.signal);
+      const inflateThenFit: ImageFitter = async (raw) => {
+        const name = streamOf.get(raw);
+        let bytes = raw;
+        if (name !== undefined && inflateOf.get(name)) {
+          try {
+            bytes = await inflateBudgeted(raw, budget, pace);
+          } catch (err) {
+            const code = (err as { code?: unknown }).code;
+            if (code === 'DOC_TOO_LARGE' || code === 'ABORTED') throw err;
+            return null; // 그림 하나가 깨졌으면(작업 시간 초과 포함) 그 그림만 건너뛴다(설계 H4)
+          }
+        }
+        return fit(bytes);
+      };
+      const { images, imageBudgetExceeded } = await collectImages(candidates, imageSource, inflateThenFit, opts.signal);
       return { units, images, headings, unitKind: 'page', ...(imageBudgetExceeded ? { imageBudgetExceeded: true } : {}) };
     },
   };
