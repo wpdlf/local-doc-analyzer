@@ -354,6 +354,17 @@ describe('chunkText — 토큰 밀도가 높은 문서의 청크 상한', () => 
       expect(chunks.join('')).toBe(text);
     }
   });
+
+  // QA36: 글자당 비용이 가장 비싼 글자(조합형 자모 — 자소 분리 한글)여도 토큰 하한이 글자 수 하한을
+  // 무력화하지 않아야 한다. 자모 비용이 2.6 으로 오른 뒤 고정값 200 은 100자 × 2.6 = 260 보다 작았다.
+  it('가장 비싼 글자(자소 분리 한글)로만 된 글에서도 조각은 글자 수 하한을 지킨다', () => {
+    const text = rep(TOKEN_SAMPLES.ko_nfd!, 5000);
+    for (const size of [1, 3, 10]) {
+      const chunks = chunkText(text, size);
+      expect(chunks.length, `maxChunkSize=${size}`).toBeLessThanOrEqual(Math.ceil(text.length / 100) + 1);
+      expect(chunks.join('')).toBe(text);
+    }
+  });
 });
 
 /**
