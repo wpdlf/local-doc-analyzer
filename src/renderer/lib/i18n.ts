@@ -350,6 +350,11 @@ export const _translations = {
   'qa.answerCancelled': { ko: '(답변이 취소되었습니다)', en: '(Answer cancelled)' },
   // 비-abort 빈 응답(로컬 모델이 토큰 없이 done 등) 시 user 단독 orphan 방지용 placeholder.
   'qa.answerEmpty': { ko: '(답변을 생성하지 못했습니다)', en: '(No answer generated)' },
+  // QA36(R-5): Q&A 답변 · 컬렉션 교차 요약/비교 결과가 잘리거나 멈췄을 때 본문 말미에 다는 표식 — 요약의
+  // summary.outputLimitMarker / contextOverflowMarker / blockedMarker 와 같은 규칙(대괄호 한 줄), 대상만 "응답".
+  'qa.outputLimitMarker': { ko: '[... 이하 생략 — AI 출력 한도에 도달해 응답이 여기서 잘렸습니다]', en: '[... truncated — the response hit the AI output limit and was cut off here]' },
+  'qa.contextOverflowMarker': { ko: '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 응답입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]', en: '[Note — the input exceeded what the model can hold at once, so part of it was dropped while this response was written. Earlier content or citations may be missing]' },
+  'qa.blockedMarker': { ko: '[... 이하 생략 — AI 프로바이더의 안전 필터로 응답이 중간에 멈췄습니다]', en: '[... truncated — the response was stopped partway by the AI provider’s safety filter]' },
   'qa.sendAria': { ko: '질문 전송', en: 'Send question' },
   'qa.copyAnswer': { ko: '답변 복사', en: 'Copy answer' },
   'qa.copied': { ko: '복사됨', en: 'Copied' },

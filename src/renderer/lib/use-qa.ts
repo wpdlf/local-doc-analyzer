@@ -986,6 +986,29 @@ export async function collectRefineAnswer(
   return answer.trim() ? answer : draft;
 }
 
+/** run 단위 절단·차단 신호 — AiClient 의 세 게터(테스트 목도 같은 모양). */
+export type RunCompletionSignals = Pick<AiClient, 'lastTruncated' | 'lastInputTruncated' | 'lastBlocked'>;
+
+/** QA36(R-5): 이 run 의 응답이 온전하지 않은가(출력 한도 · 컨텍스트 초과 · 본문 뒤 안전 필터 정지). */
+export function isRunIncomplete(client: RunCompletionSignals): boolean {
+  return !!(client.lastTruncated || client.lastInputTruncated || client.lastBlocked);
+}
+
+/**
+ * QA36(R-5, Low): 잘리거나 멈춘 응답의 본문 말미에 원인별 표식을 단다 — Q&A 답변·컬렉션 교차 요약 공용.
+ *
+ * 요약 커밋(use-summarize)은 QA30·QA33 부터 같은 신호로 표식을 달았는데, 대화에 커밋되는 두 경로는
+ * 신호를 읽지 않아 출력 한도에 걸린 답이 문장 중간에서 끊긴 채 완성본처럼 남았다. 규칙은 요약과 같다
+ * (본문 말미 대괄호 한 줄, 순서도 같다) — 저장된 대화만 봐도 미완성임을 알 수 있어야 한다.
+ */
+export function appendIncompleteMarkers(content: string, client: RunCompletionSignals): string {
+  const markers: string[] = [];
+  if (client.lastTruncated) markers.push(t('qa.outputLimitMarker'));
+  if (client.lastBlocked) markers.push(t('qa.blockedMarker'));
+  if (client.lastInputTruncated) markers.push(t('qa.contextOverflowMarker'));
+  return markers.length > 0 ? [content.trimEnd(), '', ...markers].join('\n') : content;
+}
+
 /**
  * Refine 프롬프트. 초안 + 원문 컨텍스트를 주고 "근거 있는 내용만" 을 남기도록 유도.
  * 스타일/구조는 유지, 환각 주장만 제거 — 사용자에게는 "한 번의 답변" 으로 보여야 함.
@@ -1531,8 +1554,11 @@ export function useQa() {
           const normalized = normalizeCitationPlacement(
             usedCollectionContext ? stripBareCitations(answer) : answer,
           );
+          // QA36(R-5): 출력 한도·컨텍스트 초과·안전 필터 정지로 끝난 답이면 요약과 같은 규칙의 표식.
+          // 초안과 다듬기는 같은 client 라 신호가 run 단위로 모인다 — 잘린 초안을 다듬은 답도 미완성이다.
+          const committed = appendIncompleteMarkers(normalized, client);
           // M3: 강등 답변이면 메시지에 표식 — QaChat 이 답변 아래 인라인 안내를 렌더.
-          postState.addQaMessage({ role: 'assistant', content: normalized, ...(collectionDegraded ? { degraded: true } : {}) });
+          postState.addQaMessage({ role: 'assistant', content: committed, ...(collectionDegraded ? { degraded: true } : {}) });
         } else {
           // QA post-v0.31.14: 비-abort 빈 응답(로컬 모델이 토큰 없이 done 등)이면 user 메시지만
           // 홀로 남아 짝 FIFO(addQaMessage 짝수 drop) 불변식이 깨질 수 있다. abort 경로처럼

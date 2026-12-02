@@ -55,6 +55,8 @@ vi.stubGlobal('crypto', { randomUUID: () => 'test-uuid' });
 import { useQa } from '../use-qa';
 import { useAppStore } from '../store';
 import { VectorStore } from '../vector-store';
+import { t } from '../i18n';
+import { parseCitations } from '../citation';
 
 const MODEL = 'm';
 
@@ -207,6 +209,47 @@ describe('handleAsk — 답변 다듬기는 요약 언어로 지시한다 (QA36 
     const instruction = refine.slice(refine.lastIndexOf(DRAFT) + DRAFT.length);
     expect(instruction, '다듬기 지시가 한국어다 — 작은 모델이 답을 한국어로 바꾼다').not.toMatch(/[가-힣]/);
     expect(instruction).toMatch(/中文/);
+  });
+});
+
+// QA36(R-5, Low): Q&A 답변 커밋이 run 의 절단·차단 신호(lastTruncated · lastInputTruncated ·
+// lastBlocked)를 읽지 않아, 출력 한도에 걸리거나 안전 필터로 멈춘 답이 완성본처럼 대화에 남았다
+// (요약은 같은 신호로 본문 말미에 표식을 단다 — 같은 규칙).
+describe('handleAsk — 잘리거나 멈춘 답변에 표식을 단다 (QA36 R-5)', () => {
+  it.each([
+    ['출력 한도', 'truncated', 'qa.outputLimitMarker'],
+    ['컨텍스트 초과', 'inputTruncated', 'qa.contextOverflowMarker'],
+    ['안전 필터 정지', 'blocked', 'qa.blockedMarker'],
+  ] as const)('%s → 답변 말미에 표식', async (_label, flag, key) => {
+    seed(false);
+    M[flag] = true;
+    const { result } = renderHook(() => useQa());
+    await act(async () => { await result.current.handleAsk('질문'); });
+    const content = useAppStore.getState().qaMessages.at(-1)?.content ?? '';
+    expect(content).toContain('답변 본문');
+    expect(content.trimEnd().endsWith(t(key)), '잘린 답변이 완성본처럼 남았다').toBe(true);
+  });
+
+  it('정상 완주 답변에는 표식이 없다', async () => {
+    seed(false);
+    const { result } = renderHook(() => useQa());
+    await act(async () => { await result.current.handleAsk('질문'); });
+    const content = useAppStore.getState().qaMessages.at(-1)?.content ?? '';
+    expect(content).toBe('답변 본문');
+  });
+
+  it('표식 문구는 본문 말미 대괄호 한 줄 규약을 지키고 인용으로 파싱되지 않는다', () => {
+    for (const lang of ['ko', 'en'] as const) {
+      useAppStore.setState((s) => ({ settings: { ...s.settings, uiLanguage: lang } }));
+      for (const key of ['qa.outputLimitMarker', 'qa.contextOverflowMarker', 'qa.blockedMarker'] as const) {
+        const marker = t(key);
+        expect(marker, `${lang}/${key}: 미정의 키`).not.toBe(key.split('.')[1]);
+        expect(marker.startsWith('[') && marker.endsWith(']'), `${lang}/${key}`).toBe(true);
+        expect(marker).not.toContain('\n');
+        expect(parseCitations(marker).some((seg) => seg.type === 'citation'), `${lang}/${key}`).toBe(false);
+      }
+    }
+    useAppStore.setState((s) => ({ settings: { ...s.settings, uiLanguage: 'ko' } }));
   });
 });
 
