@@ -1066,7 +1066,13 @@ export function useSummarize() {
           if (aborted || !ours) {
             imageAnalysisFailed = true;
           } else {
-            useAppStore.getState().setNotice({ message: t('ai.imageAnalysisSkipped') });
+            // QA36(R-3): 처방은 프로바이더별이다 — Ollama 는 이미지를 읽는 모델로 바꾸거나 설치,
+            // 클라우드는 설치할 것이 없으니 다른 모델 또는 이미지 분석 끄기.
+            useAppStore.getState().setNotice({
+              message: currentSettings.provider === 'ollama'
+                ? t('ai.imageAnalysisSkipped')
+                : t('ai.imageAnalysisSkippedCloud', { provider: PROVIDER_LABELS[currentSettings.provider] ?? 'AI' }),
+            });
             // 이전 run 의 enriched 잔존 방지 — raw pageTexts 재빌드 강제(성공 경로 R32 P2 와 동형).
             if (!isPartialRange && useAppStore.getState().enrichedPageTexts !== null) {
               useAppStore.getState().setEnrichedPageTexts(null);

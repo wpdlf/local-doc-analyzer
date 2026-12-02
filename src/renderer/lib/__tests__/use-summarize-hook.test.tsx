@@ -452,6 +452,27 @@ describe('useSummarize — 이미지 분석', () => {
     expect(useAppStore.getState().notice?.message).toBeTruthy();   // 비차단 안내
     expect(M.summarizeCalls.length).toBeGreaterThan(0);            // 텍스트 요약 진행
     expect(useAppStore.getState().summary).not.toBeNull();
+    // Ollama 사용자에게는 종전 처방(이미지를 읽는 모델로 바꾸거나 llava 설치)이 맞다.
+    expect(useAppStore.getState().notice?.message).toBe(t('ai.imageAnalysisSkipped'));
+  });
+
+  // QA36(R-3, Medium): 안내가 프로바이더와 무관하게 "gemma4:e2b 로 바꾸거나 llava 설치" 였다. 클라우드
+  // Vision 은 모델이 이미 이미지를 읽는데도(Gemini 생각 토큰으로 응답이 비는 등) 이 문구가 떠, 사용자가
+  // 할 수 없는 일(클라우드에 Ollama 모델 설치)을 처방했다.
+  it.each([
+    ['claude', 'Claude'], ['openai', 'OpenAI'], ['gemini', 'Gemini'],
+  ] as const)('%s Vision 실패 → Ollama 처방이 아닌 클라우드용 안내', async (provider, label) => {
+    M.imageResult = null;
+    useAppStore.setState({
+      settings: { ...DEFAULT_SETTINGS, provider, model: 'cloud-model', enableImageAnalysis: true },
+      document: makeDoc({ images: [img(0)] }),
+      notice: null, error: null,
+    });
+    await runSummarize();
+    const msg = useAppStore.getState().notice?.message ?? '';
+    expect(msg).toBe(t('ai.imageAnalysisSkippedCloud', { provider: label }));
+    expect(msg).not.toMatch(/llava|gemma4/);
+    expect(useAppStore.getState().summary, '텍스트 전용 강등은 그대로').not.toBeNull();
   });
 
   // QA post-v0.31.15: 이미지 분석 중 Stop/타임아웃이면 스퍼리어스 배너를 띄우지 않고 요약만 중단.

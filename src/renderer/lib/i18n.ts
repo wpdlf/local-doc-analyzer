@@ -125,6 +125,9 @@ export const _translations = {
   'summary.partialSaved': { ko: '중단된 요약을 생성된 부분까지 저장했습니다.', en: 'Saved the interrupted summary up to the portion that was generated.' },
   // Vision 실패 시 전체 요약을 막지 않고 텍스트 전용으로 강등할 때의 비차단 안내.
   'ai.imageAnalysisSkipped': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 (Vision 모델 없음/실패 — 모델을 gemma4:e2b 로 바꾸거나 llava 를 설치하면 이미지 포함).', en: 'Skipped image analysis and summarized text only (no/failed Vision model — switch the model to gemma4:e2b or install llava to include images).' },
+  // QA36(R-3): 위 문구는 Ollama 처방이다. 클라우드 Vision 은 모델이 이미 이미지를 읽으므로 실패는 빈 응답
+  // (Gemini 생각 토큰 등)·차단·일시 오류 쪽이다 — 설치를 권하지 않고 할 수 있는 조치를 알린다.
+  'ai.imageAnalysisSkippedCloud': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 ({provider} Vision 응답이 비었거나 실패했습니다 — 다른 모델을 쓰거나 설정에서 이미지 분석을 끄세요).', en: 'Skipped image analysis and summarized text only (the {provider} Vision response was empty or failed — try a different model, or turn off image analysis in Settings).' },
   'ai.summaryTimeout': { ko: '요약 시간이 초과되었습니다. 생성된 부분까지 표시됩니다. 청크 크기를 줄이거나 경량 모델을 사용해보세요.', en: 'Summary timed out. The portion generated so far is shown. Try reducing chunk size or using a lighter model.' },
   'ai.ollamaNotRunning': { ko: 'Ollama가 실행 중이 아닙니다. 설정을 확인해주세요.', en: 'Ollama is not running. Please check your settings.' },
   'ai.apiKeyMissing': { ko: '{provider} API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.', en: '{provider} API key is not set. Please enter it in Settings.' },
