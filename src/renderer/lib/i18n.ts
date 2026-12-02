@@ -110,6 +110,9 @@ export const _translations = {
   'summary.partialRecoverAction': { ko: '생성된 부분까지 저장', en: 'Save what was generated' },
   'summary.partialMarker': { ko: '[... 이하 생략 — 요약이 중단되어 여기까지만 저장되었습니다]', en: '[... truncated — the summary was interrupted, so only this much was saved]' },
   'summary.outputLimitMarker': { ko: '[... 이하 생략 — AI 출력 한도에 도달해 요약이 여기서 잘렸습니다]', en: '[... truncated — the summary hit the AI output limit and was cut off here]' },
+  // QA36(R-4): 본문 토큰 뒤 프로바이더의 안전 필터·인용 거부로 멈춘 응답(main 의 ai:done `blocked`).
+  // 위 출력 한도와 원인이 달라(다시 생성해도 같은 자리에서 멈출 수 있다) 문구를 따로 둔다. 같은 자리·형식.
+  'summary.blockedMarker': { ko: '[... 이하 생략 — AI 프로바이더의 안전 필터로 응답이 중간에 멈췄습니다]', en: '[... truncated — the response was stopped partway by the AI provider’s safety filter]' },
   // QA32(B·C): **입력** 절단 표식. 위 둘은 출력이 잘린 경우인데, 문서 앞부분만 보고 만든
   // 산출물에는 표식이 없어 저장본이 "이 문서의 요약" 으로 보였다. 같은 자리·형식(본문 말미
   // 대괄호 한 줄)을 쓰는 이유도 같다 — 세션에서 다시 연 요약에는 UI 상태가 남지 않는다.
@@ -125,6 +128,9 @@ export const _translations = {
   'summary.partialSaved': { ko: '중단된 요약을 생성된 부분까지 저장했습니다.', en: 'Saved the interrupted summary up to the portion that was generated.' },
   // Vision 실패 시 전체 요약을 막지 않고 텍스트 전용으로 강등할 때의 비차단 안내.
   'ai.imageAnalysisSkipped': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 (Vision 모델 없음/실패 — 모델을 gemma4:e2b 로 바꾸거나 llava 를 설치하면 이미지 포함).', en: 'Skipped image analysis and summarized text only (no/failed Vision model — switch the model to gemma4:e2b or install llava to include images).' },
+  // QA36(R-3): 위 문구는 Ollama 처방이다. 클라우드 Vision 은 모델이 이미 이미지를 읽으므로 실패는 빈 응답
+  // (Gemini 생각 토큰 등)·차단·일시 오류 쪽이다 — 설치를 권하지 않고 할 수 있는 조치를 알린다.
+  'ai.imageAnalysisSkippedCloud': { ko: '이미지 분석을 건너뛰고 텍스트만 요약했습니다 ({provider} Vision 응답이 비었거나 실패했습니다 — 다른 모델을 쓰거나 설정에서 이미지 분석을 끄세요).', en: 'Skipped image analysis and summarized text only (the {provider} Vision response was empty or failed — try a different model, or turn off image analysis in Settings).' },
   'ai.summaryTimeout': { ko: '요약 시간이 초과되었습니다. 생성된 부분까지 표시됩니다. 청크 크기를 줄이거나 경량 모델을 사용해보세요.', en: 'Summary timed out. The portion generated so far is shown. Try reducing chunk size or using a lighter model.' },
   'ai.ollamaNotRunning': { ko: 'Ollama가 실행 중이 아닙니다. 설정을 확인해주세요.', en: 'Ollama is not running. Please check your settings.' },
   'ai.apiKeyMissing': { ko: '{provider} API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해주세요.', en: '{provider} API key is not set. Please enter it in Settings.' },
@@ -344,6 +350,11 @@ export const _translations = {
   'qa.answerCancelled': { ko: '(답변이 취소되었습니다)', en: '(Answer cancelled)' },
   // 비-abort 빈 응답(로컬 모델이 토큰 없이 done 등) 시 user 단독 orphan 방지용 placeholder.
   'qa.answerEmpty': { ko: '(답변을 생성하지 못했습니다)', en: '(No answer generated)' },
+  // QA36(R-5): Q&A 답변 · 컬렉션 교차 요약/비교 결과가 잘리거나 멈췄을 때 본문 말미에 다는 표식 — 요약의
+  // summary.outputLimitMarker / contextOverflowMarker / blockedMarker 와 같은 규칙(대괄호 한 줄), 대상만 "응답".
+  'qa.outputLimitMarker': { ko: '[... 이하 생략 — AI 출력 한도에 도달해 응답이 여기서 잘렸습니다]', en: '[... truncated — the response hit the AI output limit and was cut off here]' },
+  'qa.contextOverflowMarker': { ko: '[알림 — 입력이 모델이 한 번에 다룰 수 있는 분량을 넘어, 일부를 놓친 채 작성된 응답입니다. 앞부분 내용이나 인용이 빠졌을 수 있습니다]', en: '[Note — the input exceeded what the model can hold at once, so part of it was dropped while this response was written. Earlier content or citations may be missing]' },
+  'qa.blockedMarker': { ko: '[... 이하 생략 — AI 프로바이더의 안전 필터로 응답이 중간에 멈췄습니다]', en: '[... truncated — the response was stopped partway by the AI provider’s safety filter]' },
   'qa.sendAria': { ko: '질문 전송', en: 'Send question' },
   'qa.copyAnswer': { ko: '답변 복사', en: 'Copy answer' },
   'qa.copied': { ko: '복사됨', en: 'Copied' },

@@ -17,6 +17,7 @@ import { VectorStore } from './vector-store';
 import { sanitizeErrorPath } from './error-sanitize';
 import { persistCurrentSession } from './use-session';
 import { ZOOM_MIN, ZOOM_MAX, clampZoom } from './viewer-zoom';
+import { clearImageDescriptionCache } from './enrich-doc';
 
 // 설정 저장 IPC 디바운스 타이머
 let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -234,6 +235,16 @@ function abortInFlightAiRequests(...requestIds: (string | null | undefined)[]): 
   for (const id of requestIds) {
     if (id) electronAPI.ai.abort(id).catch(() => {});
   }
+}
+
+/** QA36(R-1): enriched 페이지 텍스트의 내용 동일성 — setEnrichedPageTexts 의 bump 판정. */
+function sameEnrichedPages(a: string[] | null, b: string[] | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 // appendStream 배치 처리용 버퍼 (50ms 간격 flush)
@@ -699,6 +710,8 @@ export const useAppStore = create<AppState>((set) => ({
     // RAG 인덱스 초기화
     const { ragIndex } = prevState;
     ragIndex.clear();
+    // QA36(R-1): Vision 그림 설명 캐시는 문서 수명이다 — 닫히거나 교체된 문서의 설명을 들고 있지 않는다.
+    clearImageDescriptionCache();
     set({
       document: null,
       summaryStream: '',
@@ -838,8 +851,11 @@ export const useAppStore = create<AppState>((set) => ({
   // v0.18.22 R36 P2: 동일 reference(특히 반복적인 null) 호출은 no-op 으로 처리하여 불필요한
   // version bump 를 차단. fingerprint 가 향후 `r` 분기에서 version 을 포함하도록 바뀌어도
   // false-positive 재빌드가 발생하지 않도록 방어적 가드.
+  // QA36(R-1, High): 참조가 아니라 **내용**으로 비교한다. 요약은 run 마다 enriched 배열을 새로
+  // 만들므로, 참조 비교는 다시 요약하거나 유형만 바꿔도 버전을 올렸고 useRagBuilder 가 문서 전체를
+  // 다시 임베딩했다. 내용이 같으면 기존 참조를 그대로 둔다(그래야 builder 의 deps 도 흔들리지 않는다).
   setEnrichedPageTexts: (pages) => set((s) => (
-    s.enrichedPageTexts === pages
+    sameEnrichedPages(s.enrichedPageTexts, pages)
       ? s
       : { enrichedPageTexts: pages, enrichedPageTextsVersion: s.enrichedPageTextsVersion + 1 }
   )),

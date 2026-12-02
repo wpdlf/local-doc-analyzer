@@ -24,4 +24,6 @@ export interface StreamDoneMeta {
    * 넘쳐 앞쪽 문맥이 밀려난 경우(끊지 않고 밀어내는 모델 — 응답의 토큰 수로 안다).
    */
   inputTruncated?: true;
+  /** 본문 토큰이 나온 **뒤** 안전 필터·인용 거부로 멈췄는가 (QA36) — 받은 본문은 미완성이다. */
+  blocked?: true;
 }

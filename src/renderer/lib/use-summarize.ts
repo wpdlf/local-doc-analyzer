@@ -5,7 +5,9 @@ import { PROVIDER_LABELS, isCustomSummaryType } from '../types';
 import { AiClient } from './ai-client';
 import { chunkText, chunkChapters, chunkCharLimit, fitsChunkTokenLimit, MAX_LABELED_SEGMENT } from './chunker';
 import { normalizeCitationPlacement, stripTrailingPartialCitation, CITATION_REGEX, formatPromptPageLabel, formatUnitRange, expandMultiPageCitations } from './citation';
-import { enrichDocumentWithImages } from './enrich-doc';
+import {
+  enrichDocumentWithImages, visionCacheScope, getCachedImageDescription, putCachedImageDescription,
+} from './enrich-doc';
 import { slicePdfDocumentByPageRange, isFullRange } from './page-range';
 import {
   MAX_AI_REQUEST_DURATION_MS, STREAM_IDLE_TIMEOUT_MS, RENDERER_IDLE_BACKUP_FACTOR,
@@ -278,7 +280,7 @@ export function fitChunkSummariesForIntegration(
   }
   return best;
 }
-import type { PdfDocument, DefaultSummaryType, ActiveSummaryType, AiProviderType, AppSettings, ProgressInfo, AppError, SummaryTemplate } from '../types';
+import type { PdfDocument, PageImage, DefaultSummaryType, ActiveSummaryType, AiProviderType, AppSettings, ProgressInfo, AppError, SummaryTemplate } from '../types';
 
 // TrackFn은 요약 파이프라인 내부에서만 사용되며 'qa' 타입은 호출되지 않음.
 // 'qa'는 use-qa.ts 의 handleAsk 에서 ai-client.summarize 를 직접 호출하는 별도 경로.
@@ -367,25 +369,46 @@ async function analyzeDocumentImages(
   // isAborted() 가 true 가 된 직후 abortInFlight() 한 번 호출로 모두 끊을 수 있다.
   registerInFlight?: (requestId: string) => void,
   unregisterInFlight?: (requestId: string) => void,
+  // QA36(R-1): 이 문서·이 Vision 으로 이미 받은 그림 설명(enrich-doc 의 문서 수명 캐시). 있으면 그
+  // 그림은 보내지 않고, 새로 받은 설명은 put 으로 돌려준다(소유권 확인은 호출자 몫).
+  cache?: { get: (img: PageImage) => string | undefined; put: (img: PageImage, description: string) => void },
 ): Promise<Map<number, string[]>> {
   const imageDescriptions = new Map<number, string[]>();
+  if (doc.images.length === 0) return imageDescriptions;
 
-  const firstImg = doc.images[0];
-  if (!firstImg) return imageDescriptions;
+  // QA36(R-1, High): 종전에는 run 마다 그림을 **전부** 다시 보냈다(다시 요약·유형 전환마다 같은 그림이
+  // 재청구). 이미 설명이 있는 그림은 건너뛰고 빠진 그림만 보낸다 — preflight 도 빠진 그림 중 첫 장이다.
+  const described = new Map<PageImage, string>();
+  for (const img of doc.images) {
+    const hit = cache?.get(img);
+    if (hit) described.set(img, hit);
+  }
+  const pending = doc.images.filter((img) => !described.has(img));
+  const record = (img: PageImage, description: string): void => {
+    described.set(img, description);
+    cache?.put(img, description);
+  };
 
-  // preflight도 client를 통해 호출 (일관된 에러 처리 경로)
-  const preflightRequestId = crypto.randomUUID();
-  registerInFlight?.(preflightRequestId);
-  let preflightResult: string | null;
-  try {
-    preflightResult = await client.analyzeImage(firstImg.base64, preflightRequestId);
-  } finally {
-    unregisterInFlight?.(preflightRequestId);
+  const firstImg = pending[0];
+  if (firstImg) {
+    // preflight도 client를 통해 호출 (일관된 에러 처리 경로)
+    const preflightRequestId = crypto.randomUUID();
+    registerInFlight?.(preflightRequestId);
+    let preflightResult: string | null;
+    try {
+      preflightResult = await client.analyzeImage(firstImg.base64, preflightRequestId);
+    } finally {
+      unregisterInFlight?.(preflightRequestId);
+    }
+    if (preflightResult !== null) {
+      record(firstImg, preflightResult);
+    } else if (described.size === 0) {
+      // preflight 는 "이 Vision 이 아예 안 된다" 의 판정이다(→ 호출자가 텍스트 전용으로 강등).
+      throw new Error(t('ai.imageAnalysisFail'));
+    }
+    // 받아 둔 설명이 있으면 이 Vision 은 동작한다 — 빠진 그림 한 장의 실패로 보고 나머지를 계속한다.
+    // (재사용 전에는 preflight 가 늘 첫 장이라, 한 장만 실패하는 문서도 배치의 개별 실패로 흡수됐다.)
   }
-  if (preflightResult === null) {
-    throw new Error(t('ai.imageAnalysisFail'));
-  }
-  imageDescriptions.set(firstImg.pageIndex, [preflightResult]);
 
   // R29 (v0.18.15): Provider-aware 동시성 — OCR 가 이미 채택한 패턴 (Ollama 3 / cloud 8)
   // 을 이미지 분석에도 동일 적용. Ollama 는 단일 인스턴스라 3 이상은 의미 없지만,
@@ -393,15 +416,16 @@ async function analyzeDocumentImages(
   // 이미지 많은 PDF 의 분석 시간 30~40% 단축 (cloud provider 한정).
   // R44(R43 후속 M5): Gemini 는 무료 티어 분당 한도가 낮아 동시 8 이 429 폭주를 유발 —
   // 3 으로 하향 (429 는 ai-service 의 retryOn429 백오프가 추가 방어 — Vision/임베딩 경로 한정, generate 미적용). pdf-parser OCR 동일.
+  // 진행률은 **보낼 그림** 기준이다(재사용분은 즉시 끝난 것으로 본다).
   const BATCH = provider === 'ollama' || provider === 'gemini' ? 3 : 8;
-  for (let bi = 1; bi < doc.images.length && !isAborted(); bi += BATCH) {
-    const batch = doc.images.slice(bi, bi + BATCH);
+  for (let bi = 1; bi < pending.length && !isAborted(); bi += BATCH) {
+    const batch = pending.slice(bi, bi + BATCH);
     const processed = bi + batch.length;
     setProgressInfo?.({
-      percent: Math.min(20, Math.round((processed / doc.images.length) * 20)),
+      percent: Math.min(20, Math.round((processed / pending.length) * 20)),
       phase: 'image',
-      current: Math.min(processed, doc.images.length),
-      total: doc.images.length,
+      current: Math.min(processed, pending.length),
+      total: pending.length,
       elapsedMs: Date.now() - startTime,
     });
     const batchIds = batch.map(() => crypto.randomUUID());
@@ -420,10 +444,10 @@ async function analyzeDocumentImages(
           settled++;
           const done = bi + settled;
           setProgressInfo?.({
-            percent: Math.min(20, Math.round((done / doc.images.length) * 20)),
+            percent: Math.min(20, Math.round((done / pending.length) * 20)),
             phase: 'image',
-            current: Math.min(done, doc.images.length),
-            total: doc.images.length,
+            current: Math.min(done, pending.length),
+            total: pending.length,
             elapsedMs: Date.now() - startTime,
           });
         })),
@@ -434,15 +458,21 @@ async function analyzeDocumentImages(
     for (let ri = 0; ri < results.length; ri++) {
       const r = results[ri]!;
       const img = batch[ri]!;
-      if (r.status === 'fulfilled' && r.value) {
-        const list = imageDescriptions.get(img.pageIndex) || [];
-        list.push(r.value);
-        imageDescriptions.set(img.pageIndex, list);
-      }
+      // 완주한 설명만 기록한다 — 실패·중단(null)은 캐시에 남기지 않아 다음 run 이 다시 보낸다.
+      if (r.status === 'fulfilled' && r.value) record(img, r.value);
     }
-    setProgress(Math.min(20, Math.round((processed / doc.images.length) * 20)));
+    setProgress(Math.min(20, Math.round((processed / pending.length) * 20)));
   }
 
+  // 문서의 그림 순서대로 조립한다 — 재사용분과 새 분석분이 섞여도 결과가 run 마다 같아야 enriched 가
+  // 같은 내용이 되고(store 가 버전을 올리지 않는다) RAG 재임베딩이 일어나지 않는다.
+  for (const img of doc.images) {
+    const description = described.get(img);
+    if (!description) continue;
+    const list = imageDescriptions.get(img.pageIndex) || [];
+    list.push(description);
+    imageDescriptions.set(img.pageIndex, list);
+  }
   return imageDescriptions;
 }
 
@@ -988,12 +1018,23 @@ export function useSummarize() {
               if (stopWatch !== null) { clearInterval(stopWatch); stopWatch = null; }
             }
           }, 250);
+          // QA36(R-1): 그림 설명은 (문서, Vision 프로바이더·모델) 단위로 재사용한다. 넣을 때는 문서
+          // 소유권을 본다 — 교체된 문서의 run 이 늦게 받은 설명이 닫힌 문서의 슬롯을 되살리지 않게.
+          // 사용자 Stop 으로 끝난 run 이라도 **완주한 그림 한 장**의 설명은 유효하므로 넣는다(끊긴
+          // 호출은 null 이라 애초에 기록되지 않는다).
+          const visionScope = visionCacheScope(currentSettings);
           const imageDescriptions = await analyzeDocumentImages(
             doc, client, setProgress, progressSetter, startTime,
             isRunAborted,
             currentSettings.provider,
             (id) => visionInFlight.add(id),
             (id) => visionInFlight.delete(id),
+            {
+              get: (img) => getCachedImageDescription(doc.id, visionScope, img),
+              put: (img, description) => {
+                if (stillSameDoc()) putCachedImageDescription(doc.id, visionScope, img, description);
+              },
+            },
           );
           const enriched = enrichDocumentWithImages(doc, imageDescriptions);
           textForSummary = enriched.textForSummary;
@@ -1029,7 +1070,13 @@ export function useSummarize() {
           if (aborted || !ours) {
             imageAnalysisFailed = true;
           } else {
-            useAppStore.getState().setNotice({ message: t('ai.imageAnalysisSkipped') });
+            // QA36(R-3): 처방은 프로바이더별이다 — Ollama 는 이미지를 읽는 모델로 바꾸거나 설치,
+            // 클라우드는 설치할 것이 없으니 다른 모델 또는 이미지 분석 끄기.
+            useAppStore.getState().setNotice({
+              message: currentSettings.provider === 'ollama'
+                ? t('ai.imageAnalysisSkipped')
+                : t('ai.imageAnalysisSkippedCloud', { provider: PROVIDER_LABELS[currentSettings.provider] ?? 'AI' }),
+            });
             // 이전 run 의 enriched 잔존 방지 — raw pageTexts 재빌드 강제(성공 경로 R32 P2 와 동형).
             if (!isPartialRange && useAppStore.getState().enrichedPageTexts !== null) {
               useAppStore.getState().setEnrichedPageTexts(null);
@@ -1145,6 +1192,8 @@ export function useSummarize() {
           // 같은 규약(본문 말미 대괄호 한 줄)으로 통일하고, 복수일 수 있으므로 목록으로 모은다.
           const markers: string[] = [];
           if (runClient.lastTruncated) markers.push(t('summary.outputLimitMarker'));
+          // QA36(R-4): 본문 뒤 안전 필터·인용 거부로 멈춘 응답 — main 이 ai:done 의 `blocked` 로 알린다.
+          if (runClient.lastBlocked) markers.push(t('summary.blockedMarker'));
           if (isPartialRange && pageRange) {
             // QA35: 문서 단위로 쓴다 — 이 줄은 저장본에 남으므로 슬라이드 덱에 "페이지" 가 박히면
             // 재오픈·교차 요약 모두 번호 체계를 잘못 읽는다(formatUnitRange 는 'p.' 를 쓰지 않는다).

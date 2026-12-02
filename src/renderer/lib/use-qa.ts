@@ -9,7 +9,7 @@ import { t } from './i18n';
 import { VectorStore } from './vector-store';
 import { mergeSearchResults, resolveMembers, MAX_COLLECTION_MEMBERS } from './collection';
 import { RAG_MIN_SCORE } from '../../shared/constants';
-import type { QaMessage, ResolvedMember, CollectionSearchResult, PersistedSession } from '../types';
+import type { QaMessage, ResolvedMember, CollectionSearchResult, PersistedSession, SummaryLanguage } from '../types';
 
 const MAX_QUESTION_LENGTH = 1000;
 const MAX_QA_CONTEXT_CHARS = 8000;
@@ -986,6 +986,29 @@ export async function collectRefineAnswer(
   return answer.trim() ? answer : draft;
 }
 
+/** run 단위 절단·차단 신호 — AiClient 의 세 게터(테스트 목도 같은 모양). */
+export type RunCompletionSignals = Pick<AiClient, 'lastTruncated' | 'lastInputTruncated' | 'lastBlocked'>;
+
+/** QA36(R-5): 이 run 의 응답이 온전하지 않은가(출력 한도 · 컨텍스트 초과 · 본문 뒤 안전 필터 정지). */
+export function isRunIncomplete(client: RunCompletionSignals): boolean {
+  return !!(client.lastTruncated || client.lastInputTruncated || client.lastBlocked);
+}
+
+/**
+ * QA36(R-5, Low): 잘리거나 멈춘 응답의 본문 말미에 원인별 표식을 단다 — Q&A 답변·컬렉션 교차 요약 공용.
+ *
+ * 요약 커밋(use-summarize)은 QA30·QA33 부터 같은 신호로 표식을 달았는데, 대화에 커밋되는 두 경로는
+ * 신호를 읽지 않아 출력 한도에 걸린 답이 문장 중간에서 끊긴 채 완성본처럼 남았다. 규칙은 요약과 같다
+ * (본문 말미 대괄호 한 줄, 순서도 같다) — 저장된 대화만 봐도 미완성임을 알 수 있어야 한다.
+ */
+export function appendIncompleteMarkers(content: string, client: RunCompletionSignals): string {
+  const markers: string[] = [];
+  if (client.lastTruncated) markers.push(t('qa.outputLimitMarker'));
+  if (client.lastBlocked) markers.push(t('qa.blockedMarker'));
+  if (client.lastInputTruncated) markers.push(t('qa.contextOverflowMarker'));
+  return markers.length > 0 ? [content.trimEnd(), '', ...markers].join('\n') : content;
+}
+
 /**
  * Refine 프롬프트. 초안 + 원문 컨텍스트를 주고 "근거 있는 내용만" 을 남기도록 유도.
  * 스타일/구조는 유지, 환각 주장만 제거 — 사용자에게는 "한 번의 답변" 으로 보여야 함.
@@ -998,14 +1021,21 @@ export function buildRefinePrompt(
   draft: string,
   context: string,
   isCollection = false,
+  language: SummaryLanguage = 'ko',
 ): string {
   // QA29(B-Important): 컬렉션 모드의 컨텍스트는 전부 `[문서명 p.N]` 라벨을 달고 들어가는데
   // 규칙이 `[p.N]` 이라는 **단일 문서 형식**을 명시하면 모델이 출처를 떼어낼 유인이 된다.
   // 떨어진 맨 인용은 활성 문서로 검증돼 엉뚱한 페이지의 정상 버튼이 된다(citation.stripBareCitations
   // 주석 참조). 모드에 맞는 형식을 요구하고, 그래도 떨어지면 커밋 직전에 제거한다(이중 방어).
-  const citationRule = isCollection
-    ? '- [문서명 p.N] 인용은 **문서명을 반드시 포함한 채로** 유지, 근거를 찾을 수 없으면 제거'
-    : '- [p.N] 인용은 근거 페이지를 찾으면 그대로, 찾을 수 없으면 제거';
+  //
+  // QA36(R-2, Important): 지시 블록이 **언어와 무관하게 한국어**였다. 작은 모델은 프롬프트 마지막
+  // 지시의 언어를 따르고, 지시문이 한국어면 그쪽으로 끌려간다 — 요약 언어가 zh 일 때 다듬은 답이
+  // 한국어로 바뀌었다(gemma4:e2b KO 3/3, 초안은 ZH 3/3). 지시를 요약 언어로 쓰고 그 언어로 쓰라는 줄로
+  // 끝낸다. 앞쪽 구조 표지([질문]/[초안 답변])는 sanitizePromptInput 계약이라 그대로 둔다(초안 단계도
+  // 같은 표지로 언어를 지켰다). ko 는 종전 문구 그대로다.
+  const r = REFINE_INSTRUCTIONS[language] ?? REFINE_INSTRUCTIONS.ko;
+  const citationRule = isCollection ? r.citeCollection : r.citeSingle;
+  const languageLine = r.languageLine ? `\n${r.languageLine}` : '';
   return `${context}
 
 [질문]
@@ -1014,13 +1044,70 @@ ${question}
 [초안 답변]
 ${draft}
 
-위 초안 답변 중 원문(컨텍스트) 에서 근거를 찾을 수 있는 내용만 남기고 다시 작성하세요.
-규칙:
-- 원문에 명시되지 않은 주장은 제거하거나 "문서에서 확인되지 않음" 으로 표시
-- 문체와 구조(문단/목록 형식) 는 초안을 그대로 유지
+${r.intro}
+${r.rulesHeading}
+${r.unsupported}
+${r.keepStyle}
 ${citationRule}
-- 새 정보를 추가하지 말고 초안의 정확성만 개선`;
+${r.noNewInfo}${languageLine}`;
 }
+
+/** QA36(R-2): 다듬기 지시 블록 — 요약 언어별. `auto` 는 지시를 영어로 쓰고 초안의 언어를 유지시킨다. */
+const REFINE_INSTRUCTIONS: Record<SummaryLanguage, {
+  intro: string; rulesHeading: string; unsupported: string; keepStyle: string;
+  citeSingle: string; citeCollection: string; noNewInfo: string; languageLine: string;
+}> = {
+  ko: {
+    intro: '위 초안 답변 중 원문(컨텍스트) 에서 근거를 찾을 수 있는 내용만 남기고 다시 작성하세요.',
+    rulesHeading: '규칙:',
+    unsupported: '- 원문에 명시되지 않은 주장은 제거하거나 "문서에서 확인되지 않음" 으로 표시',
+    keepStyle: '- 문체와 구조(문단/목록 형식) 는 초안을 그대로 유지',
+    citeSingle: '- [p.N] 인용은 근거 페이지를 찾으면 그대로, 찾을 수 없으면 제거',
+    citeCollection: '- [문서명 p.N] 인용은 **문서명을 반드시 포함한 채로** 유지, 근거를 찾을 수 없으면 제거',
+    noNewInfo: '- 새 정보를 추가하지 말고 초안의 정확성만 개선',
+    languageLine: '',
+  },
+  en: {
+    intro: 'Rewrite the draft answer above, keeping only what can be supported by the source text (context).',
+    rulesHeading: 'Rules:',
+    unsupported: '- Remove claims that the source does not state, or mark them as "not confirmed in the document"',
+    keepStyle: '- Keep the tone and structure (paragraphs/lists) of the draft as they are',
+    citeSingle: '- Keep [p.N] citations when the supporting page is found; remove them otherwise',
+    citeCollection: '- Keep [document name p.N] citations **with the document name included**; remove them if no support is found',
+    noNewInfo: '- Do not add new information; only improve the accuracy of the draft',
+    languageLine: 'Write your ENTIRE answer in English.',
+  },
+  ja: {
+    intro: '上の回答草案のうち、原文（コンテキスト）で根拠を確認できる内容だけを残して書き直してください。',
+    rulesHeading: 'ルール:',
+    unsupported: '- 原文に明記されていない主張は削除するか「文書では確認できません」と記す',
+    keepStyle: '- 文体と構成（段落・箇条書きの形式）は草案のまま維持する',
+    citeSingle: '- [p.N] 引用は根拠ページが見つかればそのまま、見つからなければ削除する',
+    citeCollection: '- [文書名 p.N] 引用は**文書名を必ず含めたまま**維持し、根拠が見つからなければ削除する',
+    noNewInfo: '- 新しい情報を加えず、草案の正確さだけを改善する',
+    languageLine: '回答は必ず全て日本語で書いてください。',
+  },
+  zh: {
+    intro: '请仅保留上述草稿回答中能在原文（上下文）中找到依据的内容，并重新撰写。',
+    rulesHeading: '规则:',
+    unsupported: '- 删除原文中未明确说明的主张，或标注为“文档中未确认”',
+    keepStyle: '- 保持草稿的文体和结构（段落/列表格式）不变',
+    citeSingle: '- [p.N] 引用：找到依据页面则保留，找不到则删除',
+    citeCollection: '- [文档名 p.N] 引用必须**保留文档名**，找不到依据则删除',
+    noNewInfo: '- 不要添加新信息，只改进草稿的准确性',
+    languageLine: '你必须用中文撰写全部回答。',
+  },
+  auto: {
+    intro: 'Rewrite the draft answer above, keeping only what can be supported by the source text (context).',
+    rulesHeading: 'Rules:',
+    unsupported: '- Remove claims that the source does not state, or mark them as "not confirmed in the document"',
+    keepStyle: '- Keep the tone and structure (paragraphs/lists) of the draft as they are',
+    citeSingle: '- Keep [p.N] citations when the supporting page is found; remove them otherwise',
+    citeCollection: '- Keep [document name p.N] citations **with the document name included**; remove them if no support is found',
+    noNewInfo: '- Do not add new information; only improve the accuracy of the draft',
+    languageLine: 'Write the answer in the same language as the draft answer.',
+  },
+};
 
 // ─── Hooks ───
 
@@ -1422,7 +1509,11 @@ export function useQa() {
             const sanitizedQuestion = sanitizePromptInput(trimmed);
             // QA post-v0.31.15: draft(1차 LLM 출력)도 sanitize — LLM 이 `---`/`[질문]` 마커를 뱉으면
             // refine 프롬프트 구조가 오염될 수 있어 "프롬프트 진입 입력은 전부 sanitize"(R32/H1) 불변식 준수.
-            const refinePrompt = buildRefinePrompt(sanitizedQuestion, sanitizePromptInput(draft), `${context}${history}`, usedCollectionContext);
+            // QA36(R-2): 지시 블록은 요약 언어로 — 초안(main 의 시스템 프롬프트)과 같은 언어를 따른다.
+            const refinePrompt = buildRefinePrompt(
+              sanitizedQuestion, sanitizePromptInput(draft), `${context}${history}`, usedCollectionContext,
+              settings.summaryLanguage || 'ko',
+            );
             // v0.18.4 H1 fix: 이전에는 for-await 가 인라인되어 있었고 refine 이 0 토큰을 반환하면
             // answer='' → 바깥 `if (answer)` 가드에 걸려 draft 가 통째로 유실됐다.
             // collectRefineAnswer 헬퍼가 빈 응답 시 draft 로 fallback 시켜 불변식 보장.
@@ -1463,8 +1554,11 @@ export function useQa() {
           const normalized = normalizeCitationPlacement(
             usedCollectionContext ? stripBareCitations(answer) : answer,
           );
+          // QA36(R-5): 출력 한도·컨텍스트 초과·안전 필터 정지로 끝난 답이면 요약과 같은 규칙의 표식.
+          // 초안과 다듬기는 같은 client 라 신호가 run 단위로 모인다 — 잘린 초안을 다듬은 답도 미완성이다.
+          const committed = appendIncompleteMarkers(normalized, client);
           // M3: 강등 답변이면 메시지에 표식 — QaChat 이 답변 아래 인라인 안내를 렌더.
-          postState.addQaMessage({ role: 'assistant', content: normalized, ...(collectionDegraded ? { degraded: true } : {}) });
+          postState.addQaMessage({ role: 'assistant', content: committed, ...(collectionDegraded ? { degraded: true } : {}) });
         } else {
           // QA post-v0.31.14: 비-abort 빈 응답(로컬 모델이 토큰 없이 done 등)이면 user 메시지만
           // 홀로 남아 짝 FIFO(addQaMessage 짝수 drop) 불변식이 깨질 수 있다. abort 경로처럼

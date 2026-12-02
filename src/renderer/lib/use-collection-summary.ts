@@ -2,7 +2,7 @@ import { useAppStore, isDocSwapPending } from './store';
 import { AiClient } from './ai-client';
 import { resolveMembers } from './collection';
 import { t } from './i18n';
-import { sanitizePromptInput } from './use-qa';
+import { sanitizePromptInput, appendIncompleteMarkers, isRunIncomplete } from './use-qa';
 // QA29(B-5): 발췌/인라인 생성 입력에 `[p.N]` 을 붙이는 단일 구현을 재사용(요약 경로와 동일 규칙).
 import { labelParagraphsWithPages } from './use-summarize';
 import {
@@ -100,7 +100,12 @@ export function abortCollectionGather(): void {
  * 수집해 반환. reduce 단계와 동일한 AiClient.summarize 경로(임베딩/RAG 비의존)를 재사용한다.
  * requestId 를 모듈에 등록해 abortCollectionGather 가 in-flight 호출을 즉시 끊을 수 있게 한다(C5-M5).
  */
-async function generateMemberSummary(client: AiClient, text: string, summaryType: SummaryType, signal?: AbortSignal): Promise<string> {
+async function generateMemberSummary(
+  settings: AppSettings, text: string, summaryType: SummaryType, signal?: AbortSignal,
+): Promise<{ text: string; incomplete: boolean }> {
+  // QA36(R-5): 멤버마다 **새 클라이언트** — AiClient 의 절단·차단 플래그는 인스턴스 단위 sticky 라,
+  // 한 인스턴스를 멤버들과 reduce 가 나눠 쓰면 앞 멤버의 절단이 뒤 멤버·reduce 결과로 번진다.
+  const client = new AiClient(settings);
   const reqId = client.prepareSummarize();
   gatherRequestId = reqId;
   let out = '';
@@ -112,7 +117,7 @@ async function generateMemberSummary(client: AiClient, text: string, summaryType
   } finally {
     if (gatherRequestId === reqId) gatherRequestId = null;
   }
-  return out;
+  return { text: out, incomplete: isRunIncomplete(client) };
 }
 
 /**
@@ -187,7 +192,6 @@ export function buildCollectionSummaryPrompt(
 async function gatherMemberBlocks(
   members: ResolvedMember[],
   summaryType: SummaryType,
-  client: AiClient,
   settings: AppSettings,
   active: ActiveDocContext,
   signal: AbortSignal,
@@ -239,7 +243,9 @@ async function gatherMemberBlocks(
     // 아래 발췌 fallback 으로 자연 강등. 진행 표시는 첫 생성 시 notice 한 번(map 단계는 스트리밍 X).
     if (summary == null && typeof sourceText === 'string' && sourceText.trim().length > 0) {
       useAppStore.getState().setNotice({ message: t('collection.preparingMember', { name: m.fileName }) });
-      const gen = await generateMemberSummary(client, sourceText, summaryType, signal).catch(() => '');
+      const generated = await generateMemberSummary(settings, sourceText, summaryType, signal)
+        .catch(() => ({ text: '', incomplete: false }));
+      const gen = generated.text;
       // C5-M5: 취소로 끊긴 부분 생성물은 사용/영속화하지 않는다 — 부분 요약이 멤버 세션에
       // 완성본처럼 저장되면 다음 합성에서 재사용돼 품질이 조용히 저하된다.
       if (signal.aborted) break;
@@ -278,7 +284,12 @@ async function gatherMemberBlocks(
         const persisted = truncated
           ? `${gen.trimEnd()}\n\n${t('summary.inputTruncatedMarker')}`
           : gen;
-        if (settings.persistSessions) {
+        // QA36(R-5, Low): 생성 run 자체가 출력 한도·컨텍스트 초과·안전 필터 정지로 끝났으면 **저장하지
+        // 않는다**(이번 합성에는 그대로 쓴다). 위의 입력 예산 절단은 설계상 상수라 표식과 함께 남기는 게
+        // 맞지만(QA32 A-3 — 매번 재생성 방지), 이쪽은 그 run 의 사고다. 저장하면 다른 문서 세션의 정규
+        // 키에 잘린 요약이 들어가 그 문서를 열 때 정식 요약으로 보이고, 다음 합성은 그것을 재사용해
+        // 다시 생성할 기회도 잃는다(mergeSessionSummary 는 키를 무조건 덮어쓴다).
+        if (settings.persistSessions && !generated.incomplete) {
           void window.electronAPI.session.saveSummary?.({
             docHash: m.docHash,
             type: summaryType,
@@ -400,7 +411,9 @@ export async function generateCollectionSummary(kind: CollectionSummaryKind): Pr
       return;
     }
 
-    // client 를 gather 전에 생성 — 요약 부재 멤버의 인라인 생성에도 동일 인스턴스를 재사용.
+    // reduce 전용 클라이언트. QA36(R-5): 종전에는 이 인스턴스를 요약 부재 멤버의 인라인 생성에도 재사용
+    // 했는데, 절단·차단 플래그가 인스턴스 단위 sticky 라 멤버 생성의 절단이 reduce 결과의 표식으로
+    // 번진다 — 인라인 생성은 멤버마다 새 인스턴스를 쓴다(generateMemberSummary).
     const client = new AiClient(st.settings);
     // 컬렉션 교차 요약은 기본 유형만 지원 — 커스텀 템플릿 선택 시 'full' 로 폴백(멤버 요약 gather 기준).
     // 무음 폴백은 "커스텀 프롬프트대로 나오겠지" 기대와 어긋나므로 1회 고지(앱의 다른 무음-폴백 고지와 일관, ②C).
@@ -409,7 +422,7 @@ export async function generateCollectionSummary(kind: CollectionSummaryKind): Pr
     if (isCustomSummaryType(st.summaryType)) {
       useAppStore.getState().setNotice({ message: t('collection.customTemplateNotApplied') });
     }
-    const blocks = await gatherMemberBlocks(eligible, gatherType, client, st.settings, activeCtx, gatherController.signal);
+    const blocks = await gatherMemberBlocks(eligible, gatherType, st.settings, activeCtx, gatherController.signal);
     // C5-M5: 사용자 취소 — 안내 없이 조용히 종료(의도적 액션, finally 가 busy/notice 정리).
     if (gatherController.signal.aborted) {
       useAppStore.getState().setNotice(null);
@@ -468,7 +481,8 @@ export async function generateCollectionSummary(kind: CollectionSummaryKind): Pr
         // Q&A 에만 적용했다. 교차 요약은 **정의상 전 블록이 타 문서**인 경로인데 그 출력 방어만
         // 없었다. 조건부일 필요도 없다(항상 컬렉션 컨텍스트다).
         const cleaned = normalizeCitationPlacement(stripBareCitations(answer));
-        post.addQaMessage({ role: 'assistant', content: `**${resultTitle}**\n\n${cleaned}` });
+        // QA36(R-5): 잘리거나 멈춘 교차 요약도 완성본처럼 남기지 않는다(Q&A 답변·요약과 같은 표식 규칙).
+        post.addQaMessage({ role: 'assistant', content: appendIncompleteMarkers(`**${resultTitle}**\n\n${cleaned}`, client) });
       } else {
         // QA post-v0.31.14: 비-abort 빈 응답이면 위에서 추가한 user 메시지가 홀로 남아 짝 FIFO
         // 불변식이 깨진다. handleAsk 와 동일하게 meta='cancelled' placeholder 로 짝 유지.

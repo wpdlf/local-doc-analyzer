@@ -593,3 +593,51 @@ describe('buildRefinePrompt — 모드별 인용 규칙 (QA29 B-Important)', () 
     }
   });
 });
+
+/**
+ * QA36(R-2, Important): 다듬기 지시가 **언어와 무관하게 한국어**였다. 작은 모델은 프롬프트 **마지막
+ * 지시의 언어**를 따르므로, 요약 언어가 zh 일 때 다듬은 답이 한국어로 바뀌었다(gemma4:e2b KO 3/3 —
+ * 초안은 ZH 3/3 이었다). 지시 블록(초안 뒤)을 요약 언어로 쓰고 그 언어로 쓰라는 줄로 끝낸다.
+ */
+describe('buildRefinePrompt — 요약 언어 (QA36 R-2)', () => {
+  const HANGUL = /[가-힣]/;
+  const DRAFT = 'DRAFT-BODY [p.2]';
+  // 초안 뒤 = 다듬기 지시 블록. 앞쪽 구조 표지([질문]/[초안 답변])는 sanitize 계약이라 그대로 둔다.
+  const tail = (out: string) => out.slice(out.lastIndexOf(DRAFT) + DRAFT.length);
+
+  it.each([
+    ['zh', /中文/],
+    ['ja', /日本語/],
+    ['en', /English/],
+  ] as const)('%s: 지시 블록에 한국어가 없고 그 언어로 쓰라는 지시로 끝난다', (lang, langWord) => {
+    for (const isCollection of [false, true]) {
+      const t = tail(buildRefinePrompt('Q', DRAFT, 'CTX', isCollection, lang));
+      expect(t, `${lang}${isCollection ? '(컬렉션)' : ''}: 지시에 한국어가 섞였다`).not.toMatch(HANGUL);
+      const lastLine = t.trim().split('\n').pop() ?? '';
+      expect(lastLine, `${lang}: 마지막 줄이 출력 언어 지시가 아니다`).toMatch(langWord);
+    }
+  });
+
+  it.each(['zh', 'ja', 'en', 'auto'] as const)('%s: 규칙 셋(근거 없는 주장 · 인용 · 새 정보 금지)은 그대로다', (lang) => {
+    const single = tail(buildRefinePrompt('Q', DRAFT, 'CTX', false, lang));
+    const collection = tail(buildRefinePrompt('Q', DRAFT, 'CTX', true, lang));
+    // 단일 문서는 [p.N], 컬렉션은 문서명이 든 인용 형식을 명시한다(QA29 — 출처를 떼어낼 유인 금지).
+    expect(single).toContain('[p.N]');
+    expect(collection).not.toMatch(/(^|[^\w])\[p\.N\]/);
+    expect(collection).toMatch(/\[[^\]\n]+ p\.N\]/);
+    for (const t of [single, collection]) {
+      expect(t.split('\n').filter((l) => l.startsWith('- ')).length).toBe(4);
+    }
+  });
+
+  it('auto: 한국어로 끌려가지 않도록 지시는 영어로 쓰고 초안의 언어를 유지하라고 한다', () => {
+    const t = tail(buildRefinePrompt('Q', DRAFT, 'CTX', false, 'auto'));
+    expect(t).not.toMatch(HANGUL);
+    expect(t.trim().split('\n').pop()).toMatch(/same language as the draft/i);
+  });
+
+  it('ko 와 미지정은 종전 문구 그대로다', () => {
+    expect(buildRefinePrompt('Q', DRAFT, 'CTX', false, 'ko')).toBe(buildRefinePrompt('Q', DRAFT, 'CTX'));
+    expect(tail(buildRefinePrompt('Q', DRAFT, 'CTX'))).toContain('원문에 명시되지 않은 주장은 제거');
+  });
+});

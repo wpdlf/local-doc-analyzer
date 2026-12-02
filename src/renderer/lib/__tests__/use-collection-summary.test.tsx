@@ -5,12 +5,26 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const M = vi.hoisted(() => ({ prompt: '', tokens: ['통합', ' 결과'], throwAfter: false, midStream: null as null | (() => void) }));
+const M = vi.hoisted(() => ({
+  prompt: '', tokens: ['통합', ' 결과'], throwAfter: false, midStream: null as null | (() => void),
+  // QA36(R-5): 요약 타입별로 이 호출이 남길 run 단위 플래그 — 'full' 은 멤버 인라인 생성, 'qa' 는 reduce.
+  flags: {} as Record<string, { truncated?: boolean; inputTruncated?: boolean; blocked?: boolean }>,
+}));
 vi.mock('../ai-client', () => ({
   AiClient: class {
+    // 실제 AiClient 처럼 **인스턴스 단위** sticky — 같은 인스턴스를 멤버 생성과 reduce 가 나눠 쓰면
+    // 멤버의 절단이 reduce 결과로 번진다(그것을 잡는 테스트가 아래에 있다).
+    private t = false; private it = false; private b = false;
+    get lastTruncated() { return this.t; }
+    get lastInputTruncated() { return this.it; }
+    get lastBlocked() { return this.b; }
     prepareSummarize() { return 'req'; }
-    async *summarize(p: string) {
+    async *summarize(p: string, type?: string) {
       M.prompt = p;
+      const f = (type && M.flags[type]) || {};
+      if (f.truncated) this.t = true;
+      if (f.inputTruncated) this.it = true;
+      if (f.blocked) this.b = true;
       let i = 0;
       for (const tk of M.tokens) {
         yield tk;
@@ -36,6 +50,7 @@ import { buildCollectionSummaryPrompt, generateCollectionSummary, abortCollectio
 import { useAppStore } from '../store';
 import { VectorStore } from '../vector-store';
 import { CITATION_REGEX } from '../citation';
+import { t } from '../i18n';
 
 const MODEL = 'm';
 
@@ -91,6 +106,7 @@ beforeEach(() => {
   // QA32: `M.tokens` 도 못박는다 — 리셋하지 않으면 이것을 바꾸는 테스트가 뒤 테스트로 누수돼
   // 순서 의존 그린이 된다(QA22 가 셔플로 실측한 클래스. 실제로 한 번 밟았다).
   M.tokens = ['통합', ' 결과'];
+  M.flags = {};
   mockSessionList.mockResolvedValue([manifestEntry('b'.repeat(64), MODEL, 3)]);
   useAppStore.getState().ragIndex.clear();
   // 활성 문서 메모리 표현·busy 플래그 리셋 — 테스트 간 누수 차단(QA M1 메모리 폴백 경로가 이 값을 읽음)
@@ -294,6 +310,52 @@ describe('generateCollectionSummary (L2)', () => {
     expect(mockSaveSummary).toHaveBeenCalledTimes(2);
     const saved = (mockSaveSummary.mock.calls as unknown as { summary: { content: string } }[][])[0]![0]!;
     expect(saved.summary.content).not.toContain('앞부분만 읽고 작성한 요약');
+  });
+
+  // QA36(R-5, Low): 인라인 멤버 요약은 **다른 문서 세션의 정규 키**에 저장된다. 그런데 생성 run 의
+  // 절단·차단 신호(lastTruncated · lastInputTruncated · lastBlocked)를 보지 않아, 출력 한도에 걸리거나
+  // 안전 필터로 멈춘 요약이 그 문서의 정식 요약으로 들어갔다(그 문서를 열면 그대로 보이고, 다음 합성은
+  // 그것을 재사용해 다시 생성하지도 않는다). 이번 합성에는 쓰되 저장하지 않는다.
+  it.each([
+    ['출력 한도', { truncated: true }],
+    ['컨텍스트 초과', { inputTruncated: true }],
+    ['안전 필터 정지', { blocked: true }],
+  ] as const)('%s 로 끝난 인라인 멤버 요약은 그 문서의 정규 키에 저장하지 않는다', async (_label, flags) => {
+    seedActive();
+    setStore(['a'.repeat(64), 'b'.repeat(64)]);
+    mockSessionLoad.mockImplementation((h: string) =>
+      Promise.resolve(memberSession(h === 'a'.repeat(64) ? 'Alpha.pdf' : 'Beta.pdf',
+        null, h === 'a'.repeat(64) ? '알파 본문' : '베타 본문')));
+    M.flags = { full: { ...flags } };
+
+    await generateCollectionSummary('comparison');
+
+    expect(mockSaveSummary, '잘린 멤버 요약이 다른 문서의 정규 요약으로 저장됐다').not.toHaveBeenCalled();
+    // 이번 합성에는 생성분을 그대로 쓴다(발췌로 강등하지 않는다).
+    expect(M.prompt).toContain('통합 결과');
+    // 멤버 생성의 절단이 reduce 결과의 표식으로 번지지 않는다(인스턴스를 나눠 쓴다).
+    const content = useAppStore.getState().qaMessages.at(-1)?.content ?? '';
+    for (const key of ['qa.outputLimitMarker', 'qa.contextOverflowMarker', 'qa.blockedMarker'] as const) {
+      expect(content).not.toContain(t(key));
+    }
+  });
+
+  it.each([
+    ['출력 한도', { truncated: true }, 'qa.outputLimitMarker'],
+    ['컨텍스트 초과', { inputTruncated: true }, 'qa.contextOverflowMarker'],
+    ['안전 필터 정지', { blocked: true }, 'qa.blockedMarker'],
+  ] as const)('reduce 가 %s 로 끝나면 결과 말미에 표식이 붙는다', async (_label, flags, key) => {
+    seedActive();
+    setStore(['a'.repeat(64), 'b'.repeat(64)]);
+    mockSessionLoad.mockImplementation((h: string) =>
+      Promise.resolve(memberSession(h === 'a'.repeat(64) ? 'Alpha.pdf' : 'Beta.pdf', '요약', 'fulltext')));
+    M.flags = { qa: { ...flags } };
+
+    await generateCollectionSummary('unified');
+
+    const content = useAppStore.getState().qaMessages.at(-1)?.content ?? '';
+    expect(content).toContain('통합 결과');
+    expect(content.trimEnd().endsWith(t(key)), '잘린 교차 요약이 완성본처럼 남았다').toBe(true);
   });
 
   it('생성 실패 멤버는 본문 발췌로 fallback(영속화 skip)', async () => {
