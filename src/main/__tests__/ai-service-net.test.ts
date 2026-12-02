@@ -33,6 +33,9 @@ import {
   finalizeVisionResult,
   OCR_MAX_CHARS,
   OCR_MAX_OUTPUT_TOKENS,
+  geminiThinkingPlan,
+  GEMINI_MINIMAL_THINKING_HEADROOM,
+  GEMINI_DEFAULT_THINKING_HEADROOM,
 } from '../ai-service';
 import {
   resolveNumCtx, estimateTokens, numCtxTimeoutScale, __resetStickyNumCtxForTest,
@@ -1093,10 +1096,11 @@ describe('generate → streamRequest (스트리밍)', () => {
 
   // 4-way 파리티(딥다이브): 클라우드 생성 출력 토큰 상한(4096)이 세 프로바이더 모두 요청 바디에
   // 실리는지. 이전엔 Claude/Gemini 만 있고 OpenAI 는 누락돼 출력 길이·비용이 갈렸다.
+  // QA36: Gemini 의 상한은 생각 토큰과 답을 합친 값이라 생각 몫의 여유를 더한다 — **보이는 답**의 자리가 4096 으로 같다.
   it.each([
     ['claude', '"max_tokens":4096', 'data: {"type":"content_block_delta","delta":{"text":"hi"}}\n'],
     ['openai', '"max_tokens":4096', 'data: {"choices":[{"delta":{"content":"hi"}}]}\n'],
-    ['gemini', '"maxOutputTokens":4096', 'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'],
+    ['gemini', `"maxOutputTokens":${4096 + GEMINI_DEFAULT_THINKING_HEADROOM}`, 'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'],
   ] as const)('%s generate 요청 바디에 출력 토큰 상한 포함', async (provider, needle, tokenLine) => {
     let capturedReq: ReturnType<typeof makeReq> | undefined;
     M.httpsRequest.mockImplementation((_o: unknown, cb: (r: unknown) => void) => {
@@ -1345,6 +1349,79 @@ describe('QA36: OCR 출력 상한 — 예산과 잘림 표식', () => {
     expect(OCR_MAX_OUTPUT_TOKENS * 1.52).toBeGreaterThanOrEqual(OCR_MAX_CHARS);
     // 렌더러 모델 목록에서 출력 상한이 가장 작은 것은 Claude Haiku 3.5(8,192) — 넘기면 OCR 요청이 400 으로 거부된다.
     expect(OCR_MAX_OUTPUT_TOKENS).toBeLessThanOrEqual(8192);
+  });
+});
+
+/**
+ * QA36: Gemini 의 생각(thinking) 토큰이 출력 상한을 먹었다.
+ *
+ * Gemini 는 maxOutputTokens 가 생각 토큰과 답을 **합친** 상한이고 생각 토큰도 과금된다(공개 문서). 앱의 기본
+ * 모델 gemini-3.5-flash 는 생각이 기본으로 켜져 있어(MEDIUM) 이미지 분석(300)이 MAX_TOKENS 빈 응답으로 끝났고
+ * — preflight 가 실패해 그림을 전부 건너뛴다 —, OCR(종전 2000) · 요약(4096)도 잠식됐다.
+ */
+describe('QA36: Gemini 요청의 thinkingConfig 와 출력 여유', () => {
+  const geminiBody = async (run: () => Promise<unknown>, sse: boolean): Promise<{ generationConfig: Record<string, unknown> }> => {
+    let sent: ReturnType<typeof makeReq> | null = null;
+    M.httpsRequest.mockImplementation((_o: unknown, cb: (r: unknown) => void) => {
+      const req = makeReq();
+      sent = req;
+      queueMicrotask(() => {
+        const res = makeRes({ statusCode: 200 });
+        cb(res);
+        const ok = { candidates: [{ content: { parts: [{ text: '결과' }] }, finishReason: 'STOP' }] };
+        queueMicrotask(() => { res.emit('data', Buffer.from(sse ? `data: ${JSON.stringify(ok)}\n` : JSON.stringify(ok))); res.emit('end'); });
+      });
+      return req;
+    });
+    await run();
+    return JSON.parse(String((sent as unknown as ReturnType<typeof makeReq>).write.mock.calls[0]![0]));
+  };
+  const summarize = (model: string) => () => generate('gt', { text: 'x', type: 'full', provider: 'gemini', model, ollamaBaseUrl: 'http://localhost:11434' }, 'key', makeWin() as never);
+  const image = (model: string) => () => analyzeImage('iVBORimg', 'gemini', model, 'x', 'key');
+  const ocr = (model: string) => () => analyzeImageForOcr('iVBORimg', 'gemini', model, 'x', 'key');
+
+  // 생각 수준 MINIMAL 을 받는 모델(문서의 모델별 표) — 끈 것에 가장 가깝다. 앱 목록의 3.5 Flash · 3.1 Flash-Lite 가 여기다.
+  it.each([
+    ['요약', summarize, true, 4096],
+    ['이미지 분석', image, false, 300],
+    ['OCR', ocr, false, 8192],
+  ] as const)('gemini-3.5-flash %s 요청은 thinkingLevel MINIMAL 을 싣고, 출력 상한에 생각 몫을 더한다', async (_l, call, sse, base) => {
+    const { generationConfig } = await geminiBody(call('gemini-3.5-flash'), sse);
+    expect(generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+    expect(generationConfig.maxOutputTokens).toBe(base + GEMINI_MINIMAL_THINKING_HEADROOM);
+  });
+
+  it('gemini-3.1-flash-lite 도 MINIMAL', async () => {
+    const { generationConfig } = await geminiBody(image('gemini-3.1-flash-lite'), false);
+    expect(generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' });
+  });
+
+  // gemini-2.5-pro 는 생각을 끌 수 없고(예산 128~32768), 지금은 요청이 Gemini 3 모델로 넘겨진다 — Gemini 3 에 예산을
+  // 보내면 간헐 400, 2.5 에 생각 수준을 보내면 400 이다. 어느 쪽도 안전하지 않으니 설정은 싣지 않고 여유만 준다.
+  it.each([
+    ['이미지 분석', image, false, 300],
+    ['요약', summarize, true, 4096],
+  ] as const)('gemini-2.5-pro %s 요청은 thinkingConfig 없이 기본 생각 상한만큼 여유를 더한다', async (_l, call, sse, base) => {
+    const { generationConfig } = await geminiBody(call('gemini-2.5-pro'), sse);
+    expect('thinkingConfig' in generationConfig).toBe(false);
+    expect(generationConfig.maxOutputTokens).toBe(base + GEMINI_DEFAULT_THINKING_HEADROOM);
+  });
+
+  it('어떤 모델에도 thinkingBudget 은 보내지 않는다 (Gemini 3 에서 폐기 — 간헐 400)', async () => {
+    for (const m of ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-4-neon']) {
+      const { generationConfig } = await geminiBody(image(m), false);
+      expect(JSON.stringify(generationConfig), m).not.toContain('thinkingBudget');
+    }
+  });
+
+  it('geminiThinkingPlan — MINIMAL 을 문서가 확인한 모델에만 쓴다', () => {
+    for (const m of ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3-flash-preview']) {
+      expect(geminiThinkingPlan(m).thinkingConfig, m).toEqual({ thinkingLevel: 'MINIMAL' });
+    }
+    // MINIMAL 을 받지 않는 모델(3.8 Flash · 3.1 Pro · Gemini 4)이나 모르는 모델에 보내면 400 이다.
+    for (const m of ['gemini-3.8-flash', 'gemini-3.1-pro-preview', 'gemini-4-neon', 'gemini-2.5-pro', 'gemini-3.5-flash-image', 'm']) {
+      expect(geminiThinkingPlan(m).thinkingConfig, m).toBeUndefined();
+    }
   });
 });
 

@@ -40,6 +40,67 @@ export function geminiModelUrl(model: string, method: string, sse: boolean): str
   return `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:${method}${sse ? '?alt=sse' : ''}`;
 }
 
+/**
+ * Gemini 생각(thinking) 설정 — 모델별 (QA36).
+ *
+ * ## 왜 필요한가
+ * Gemini 의 `maxOutputTokens` 는 **생각 토큰과 답을 합친** 상한이고 생각 토큰도 과금된다. 앱의 기본 모델
+ * gemini-3.5-flash 는 생각이 기본으로 켜져 있어(MEDIUM), 이미지 분석(300)이 생각만 하다 MAX_TOKENS 빈 응답으로
+ * 끝났다 — preflight 가 실패해 문서의 그림을 전부 건너뛴다. OCR · 요약도 같은 상한을 생각에 내줬다.
+ *
+ * ## 모델별 규칙 (공개 문서 확인 2026-12-02 — Vertex AI "Thinking" 페이지의 모델별 표 · Gemini API 레퍼런스의
+ * ThinkingConfig · AI Studio "Thinking" · "Deprecations" 페이지)
+ *   - Gemini 3 이후는 `thinkingLevel`. MINIMAL("가장 적은 생각 — 생각 없이 답하기도 한다")을 받는 모델:
+ *     3.6 Flash · 3.5 Flash · 3.5 Flash-Lite · 3.1 Flash-Lite · 3 Flash(preview). 끌 수는 없고 MINIMAL 이 가장 끈 것에
+ *     가깝다. 3.8 Flash · 3.1 Pro · Gemini 4 는 MINIMAL 을 받지 않는다(LOW 부터).
+ *   - Gemini 2.5 는 `thinkingBudget`. 2.5 Pro 는 128~32,768 이고 **끌 수 없다**(기본 "자동, 최대 8,192").
+ *   - `thinkingBudget` 은 Gemini 3 이후에서 폐기됐다 — "Gemini 3 모델에 쓰면 간헐적으로 400 INVALID_ARGUMENT".
+ *     `thinkingLevel` 을 2.5 이하에 쓰면 400, 둘을 함께 보내도 400.
+ *   - 그런데 **gemini-2.5-pro 요청은 이제 gemini-3.8-flash 로, gemini-3.5-flash 요청은 gemini-3.6-flash 로
+ *     넘겨진다**(Deprecations, 2026-12-01 부터). 그래서 2.5 Pro 에 "최소 예산 128" 을 보내면 실제로는 Gemini 3
+ *     모델이 받아 간헐 400 이 날 수 있고, 생각 수준을 보내면 요청 모델(2.5) 기준으로 400 일 수 있다 — 어느 쪽도
+ *     안전하지 않다. 설정은 싣지 않고 **기본 생각 상한만큼 출력 여유**를 더한다(생각은 지금처럼 과금된다).
+ *     gemini-3.5-flash 는 넘겨지는 3.6 Flash 도 MINIMAL 을 받으므로 문제없다.
+ *
+ * 모르는 모델에는 설정을 싣지 않는다 — 그 모델이 받지 않는 값을 보내면 요청 전체가 400 으로 실패한다.
+ * @internal 테스트 노출용 export
+ */
+export function geminiThinkingPlan(model: string): {
+  thinkingConfig?: { thinkingLevel: 'MINIMAL' };
+  /** 출력 상한에 더할 생각 몫 — 보이는 답의 자리가 다른 프로바이더와 같아지도록. */
+  headroomTokens: number;
+} {
+  if (GEMINI_MINIMAL_THINKING_MODEL_RE.test(model)) {
+    return { thinkingConfig: { thinkingLevel: 'MINIMAL' }, headroomTokens: GEMINI_MINIMAL_THINKING_HEADROOM };
+  }
+  return { headroomTokens: GEMINI_DEFAULT_THINKING_HEADROOM };
+}
+
+/** 문서의 모델별 표에서 thinkingLevel MINIMAL 을 받는다고 확인한 모델(정확한 ID). */
+const GEMINI_MINIMAL_THINKING_MODEL_RE = /^gemini-(?:3-flash-preview|3\.1-flash-lite|3\.5-flash|3\.5-flash-lite|3\.6-flash)$/;
+
+/**
+ * MINIMAL 에서도 생각을 아주 안 하는 것은 보장되지 않는다("가장 적은 생각"). 이미지 분석(300)이 다시 생각에
+ * 다 먹히지 않을 만큼만 둔다 — 쓰지 않으면 과금되지 않는다. 문서에 MINIMAL 의 토큰 수는 없어 판단값이다.
+ * @internal 테스트 노출용 export
+ */
+export const GEMINI_MINIMAL_THINKING_HEADROOM = 1024;
+
+/**
+ * 생각을 조절하지 못하는 모델의 여유 — 2.5 Pro 의 기본 생각 상한("자동, 최대 8,192토큰", Vertex AI 문서).
+ * @internal 테스트 노출용 export
+ */
+export const GEMINI_DEFAULT_THINKING_HEADROOM = 8192;
+
+/** Gemini generationConfig 의 출력 상한 · 생각 설정 — 생성 스트림과 Vision/OCR 이 같은 규칙을 쓴다. */
+function geminiOutputConfig(model: string, visibleMaxTokens: number): Record<string, unknown> {
+  const plan = geminiThinkingPlan(model);
+  return {
+    maxOutputTokens: visibleMaxTokens + plan.headroomTokens,
+    ...(plan.thinkingConfig ? { thinkingConfig: plan.thinkingConfig } : {}),
+  };
+}
+
 /** abort 가능한 sleep — signal 발화 시 즉시 reject 하고 타이머/리스너를 정리한다. */
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -721,17 +782,19 @@ async function generateGemini(
   win: BrowserWindow,
 ): Promise<void> {
   const { system, user } = splitPrompt(prompt);
+  const model = request.model || 'gemini-3.5-flash';
   const body = JSON.stringify({
     contents: [{ role: 'user', parts: [{ text: user }] }],
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
       temperature: request.temperature ?? 0.3,
-      maxOutputTokens: GENERATE_MAX_OUTPUT_TOKENS,
+      // QA36: 생각 토큰이 같은 상한을 먹으므로 생각 설정과 그 몫의 여유를 함께 싣는다(geminiThinkingPlan).
+      ...geminiOutputConfig(model, GENERATE_MAX_OUTPUT_TOKENS),
     },
   });
 
   return streamRequest(requestId, {
-    url: geminiModelUrl(request.model || 'gemini-3.5-flash', 'streamGenerateContent', true),
+    url: geminiModelUrl(model, 'streamGenerateContent', true),
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1542,6 +1605,7 @@ async function callVision(
     }
     case 'gemini': {
       if (!apiKey) throw new Error('Gemini API 키가 필요합니다.');
+      const geminiModel = model || 'gemini-3.5-flash';
       const body = JSON.stringify({
         contents: [{
           role: 'user',
@@ -1550,11 +1614,12 @@ async function callVision(
             { text: config.prompt },
           ],
         }],
-        generationConfig: { maxOutputTokens: config.maxTokens },
+        // QA36: 이미지 분석(300)은 생각이 상한을 다 먹어 빈 응답으로 끝났다 — 생각 설정과 그 몫의 여유(geminiThinkingPlan).
+        generationConfig: geminiOutputConfig(geminiModel, config.maxTokens),
       });
       // R44: 무료 티어 429 시 지수 백오프 재시도 — 이미지 설명/OCR 페이지 무음 누락 방지
       const result = await retryOn429(
-        () => httpPost(geminiModelUrl(model || 'gemini-3.5-flash', 'generateContent', false), {
+        () => httpPost(geminiModelUrl(geminiModel, 'generateContent', false), {
           'Content-Type': 'application/json',
           'x-goog-api-key': apiKey,
         }, body, config.timeoutMs, signal),
