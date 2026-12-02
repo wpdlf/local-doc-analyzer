@@ -35,6 +35,11 @@ const M = vi.hoisted(() => ({
   // QA29(C-3): N 개의 토큰을 내보낸 **뒤** 스트림이 환경 요인으로 죽는 상황(모델 언로드·연결
   // 단절). null 이면 정상 완주. 사용자 abort 와 달리 ABORTED 코드가 아니라 일반 실패다.
   throwAfterTokens: null as number | null,
+  // QA36(R-1): N 번째 이후의 Vision 호출은 null 을 돌려준다 — Stop 으로 끊긴 in-flight 호출(main 은
+  // ABORTED 로 실패하고 AiClient.analyzeImage 는 그것을 null 로 뭉갠다)을 흉내 낸다.
+  imageNullAfter: null as number | null,
+  // QA36(R-4): main 이 본문 뒤 안전 필터로 멈췄다고 알린 run(ai:done 의 blocked).
+  blocked: false,
 }));
 
 vi.mock('../ai-client', () => ({
@@ -44,6 +49,8 @@ vi.mock('../ai-client', () => ({
     get lastTruncated() { return M.truncated; }
     // QA33(H5): 입력(컨텍스트 상한) 절단은 출력 절단과 별개 축이다 — 실제 AiClient 와 같은 모양.
     get lastInputTruncated() { return M.inputTruncated; }
+    // QA36(R-4): 본문 뒤 안전 필터 정지 — 위 둘과 같은 run 단위 sticky 플래그.
+    get lastBlocked() { return M.blocked; }
     async isAvailable() { return M.available; }
     prepareSummarize() { return `req-${++M.reqCounter}`; }
     // 실제 시그니처: summarize(text, type, requestId?) — 계약 패리티를 위해 3번째 인자 포함.
@@ -64,6 +71,7 @@ vi.mock('../ai-client', () => ({
       // 첫 호출(run1 preflight)만 gate 에서 대기 (C5-M1 race 재현). 이후 호출은 즉시 진행.
       if (M.imageGate && M.imageCalls === 1) { await M.imageGate; }
       if (M.imageDelayMs > 0) { await new Promise((r) => setTimeout(r, M.imageDelayMs)); }
+      if (M.imageNullAfter !== null && M.imageCalls > M.imageNullAfter) return null;
       return M.imageResult;
     }
   },
@@ -96,6 +104,9 @@ function img(pageIndex: number): PageImage {
 }
 
 beforeEach(() => {
+  // QA36(R-1): Vision 설명 캐시는 문서 수명이다 — 테스트들이 같은 문서 id(doc-1)와 같은 그림을 쓰므로
+  // 앞 테스트가 받은 설명이 뒤 테스트의 Vision 호출을 대신하지 않도록 문서 교체 경로로 비운다.
+  useAppStore.getState().resetSummaryState();
   M.available = true;
   M.tokens = ['핵심 ', '요약'];
   M.summarizeCalls = [];
@@ -110,6 +121,8 @@ beforeEach(() => {
   M.onToken = null;
   M.imageDelayMs = 0;
   M.throwAfterTokens = null;
+  M.imageNullAfter = null;
+  M.blocked = false;
   abortMock.mockClear();
   useAppStore.setState({
     settings: { ...DEFAULT_SETTINGS, provider: 'ollama', enableImageAnalysis: false },
@@ -471,6 +484,120 @@ describe('useSummarize — 이미지 분석', () => {
     expect(useAppStore.getState().error).toBeNull();  // 스퍼리어스 배너 없음
     // 구 문서(doc-1) 대상 요약이 새 문서에 커밋되지 않음.
     expect(useAppStore.getState().summary).toBeNull();
+  });
+});
+
+// QA36(R-1, High): 다시 요약하거나 요약 유형을 바꿀 때마다 **같은 그림을 Vision 에 다시 보내고**
+// 그 결과(내용이 같은 enriched)로 버전을 올려 **문서 전체를 다시 임베딩**했다. 클라우드에서 그림
+// 50장 문서를 세 유형으로 요약하면 Vision 150회 + 임베딩 3번이 청구됐다(QA 재현: 6장 → 6·12·18회,
+// enrichedPageTextsVersion 3).
+describe('useSummarize — 그림 설명 재사용 (QA36 R-1)', () => {
+  const PAGES = ['1쪽 본문', '2쪽 본문', '3쪽 본문', '4쪽 본문', '5쪽 본문', '6쪽 본문'];
+  const sixImageDoc = () => makeDoc({
+    pageCount: 6, pageTexts: [...PAGES], extractedText: PAGES.join('\n\n'),
+    images: [img(0), img(1), img(2), img(3), img(4), img(5)],
+  });
+  const cloud = (over: Partial<typeof DEFAULT_SETTINGS> = {}) => ({
+    ...DEFAULT_SETTINGS, provider: 'claude' as const, model: 'claude-test', enableImageAnalysis: true, ...over,
+  });
+  const lastPrompt = () => M.summarizeCalls[M.summarizeCalls.length - 1]?.text ?? '';
+  const countDesc = (text: string, desc: string) => text.split(`[이미지 분석: ${desc}]`).length - 1;
+
+  it('full → keywords → full: 그림은 한 번만 분석하고 enriched 버전도 한 번만 오른다 (재임베딩 없음)', async () => {
+    useAppStore.setState({ settings: cloud(), document: sixImageDoc() });
+    const v0 = useAppStore.getState().enrichedPageTextsVersion;
+    const { result } = renderHook(() => useSummarize());
+    for (const type of ['full', 'keywords', 'full'] as const) {
+      useAppStore.setState({ summaryType: type });
+      await act(async () => { await result.current.handleSummarize(); });
+      expect(M.imageCalls, `${type} 요약 뒤 누적 Vision 호출`).toBe(6);
+      // 재사용한 설명도 요약 입력에 그대로 들어가야 한다(캐시가 조용히 빈 설명을 돌려주면 안 된다).
+      expect(countDesc(lastPrompt(), 'IMG_DESC'), `${type}: 프롬프트의 그림 설명 수`).toBe(6);
+    }
+    expect(useAppStore.getState().enrichedPageTextsVersion - v0, '내용이 같은 enriched 로 버전이 올라 RAG 가 재빌드된다').toBe(1);
+    expect(useAppStore.getState().summary?.type).toBe('full');
+  });
+
+  it('Vision 모델이 바뀌면 새로 분석한다 (다른 모델의 설명을 재사용하지 않는다)', async () => {
+    useAppStore.setState({ settings: cloud(), document: sixImageDoc() });
+    const { result } = renderHook(() => useSummarize());
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(6);
+    const v1 = useAppStore.getState().enrichedPageTextsVersion;
+
+    M.imageResult = 'MODEL_B_DESC';
+    useAppStore.setState({ settings: cloud({ model: 'claude-other' }) });
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(12);
+    expect(countDesc(lastPrompt(), 'MODEL_B_DESC')).toBe(6);
+    expect(lastPrompt()).not.toContain('[이미지 분석: IMG_DESC]');
+    // 내용이 달라졌으므로 RAG 는 새 설명으로 다시 빌드돼야 한다.
+    expect(useAppStore.getState().enrichedPageTextsVersion).toBe(v1 + 1);
+  });
+
+  it('프로바이더가 바뀌어도 새로 분석한다', async () => {
+    useAppStore.setState({ settings: cloud(), document: sixImageDoc() });
+    const { result } = renderHook(() => useSummarize());
+    await act(async () => { await result.current.handleSummarize(); });
+    useAppStore.setState({ settings: cloud({ provider: 'openai' }) });
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(12);
+  });
+
+  it('중단된 run 이 받은 일부 설명은 "완료" 로 취급되지 않는다 — 다음 run 은 나머지만 분석해 전부 채운다', async () => {
+    // Ollama 는 배치 3: preflight(1) → [2,3,4] → [5,6]. 첫 배치가 시작되는 순간 사용자가 멈춘다.
+    useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, provider: 'ollama', enableImageAnalysis: true }, document: sixImageDoc() });
+    const { result } = renderHook(() => useSummarize());
+    M.imageNullAfter = 1; // Stop 으로 끊긴 in-flight 호출은 null
+    M.onAnalyzeImage = () => { if (M.imageCalls === 2) result.current.handleAbort(); };
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.summarizeCalls, '중단된 run 이 요약까지 진행됐다').toHaveLength(0);
+    const afterStop = M.imageCalls;
+    expect(afterStop).toBe(4); // preflight 1 + 끊긴 배치 3
+
+    M.imageNullAfter = null;
+    M.onAnalyzeImage = null;
+    await act(async () => { await result.current.handleSummarize(); });
+    // 첫 장(완주한 preflight)만 재사용하고 끊긴 다섯 장은 다시 보낸다.
+    expect(M.imageCalls - afterStop).toBe(5);
+    expect(countDesc(lastPrompt(), 'IMG_DESC'), '끊긴 그림이 설명 없이 요약됐다').toBe(6);
+  });
+
+  it('문서를 닫으면 설명 캐시를 비운다 (다음 문서가 같은 id 여도 재사용하지 않는다)', async () => {
+    useAppStore.setState({ settings: cloud(), document: sixImageDoc() });
+    const { result } = renderHook(() => useSummarize());
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(6);
+    act(() => { useAppStore.getState().setDocument(null); });
+    useAppStore.setState({ document: sixImageDoc() });
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(12);
+  });
+
+  it('다른 문서로 교체하면 설명 캐시를 비운다', async () => {
+    useAppStore.setState({ settings: cloud(), document: sixImageDoc() });
+    const { result } = renderHook(() => useSummarize());
+    await act(async () => { await result.current.handleSummarize(); });
+    act(() => { useAppStore.getState().setDocument(makeDoc({ id: 'doc-2' })); });
+    useAppStore.setState({ document: sixImageDoc() });
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(12);
+  });
+
+  it('문서가 교체된 뒤 늦게 도착한 설명은 캐시에 남지 않는다 (닫힌 문서의 설명 누수 방지)', async () => {
+    useAppStore.setState({ settings: cloud(), document: sixImageDoc() });
+    // preflight 도중 다른 문서로 교체(resetSummaryState 가 캐시를 비운 뒤 preflight 가 설명을 돌려준다).
+    M.onAnalyzeImage = () => {
+      if (M.imageCalls === 1) useAppStore.getState().setDocument(makeDoc({ id: 'doc-2' }));
+    };
+    const { result } = renderHook(() => useSummarize());
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls).toBe(1);
+    M.onAnalyzeImage = null;
+    // 같은 id 의 문서로 돌아와도(실제로는 새 파싱이라 id 가 다르다) 늦게 온 설명을 재사용하지 않는다.
+    useAppStore.setState({ document: sixImageDoc(), isGenerating: false });
+    await act(async () => { await result.current.handleSummarize(); });
+    expect(M.imageCalls - 1).toBe(6);
   });
 });
 
