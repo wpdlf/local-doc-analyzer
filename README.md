@@ -23,7 +23,7 @@ PDF · Word · PowerPoint · Hangul (HWP / HWPX)
 
 Most AI summarizers make you upload the file. This app runs the model on your own machine (through [Ollama](https://ollama.com)), so exam papers, internal documents, and paper drafts stay where they are. Cloud models (Claude, OpenAI, Gemini) are used only if you choose them.
 
-- **Nothing leaves your PC** — the default setup is fully local and keeps working offline once the model is downloaded. No account, no API key
+- **Your documents never leave your PC** — the default setup is fully local and keeps working offline once the model is downloaded. From then on, the only connection the app makes on its own is a startup update check on GitHub, which you can [turn off](#automatic-updates). No account, no API key
 - **Every claim can be checked** — summaries and answers carry `[p.12]` citations; click one and the source opens at that page, so you can verify instead of trusting
 - **Reads Korean office documents** — Hangul (한글) files, both HWP 5.x and HWPX, alongside PDF, Word, and PowerPoint, with tables kept as tables
 - **Reads what isn't text** — charts, diagrams, and scanned pages are read by the same local model (image analysis and OCR); there is no separate Vision model to install
