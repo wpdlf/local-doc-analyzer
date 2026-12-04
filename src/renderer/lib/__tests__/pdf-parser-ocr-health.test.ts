@@ -35,9 +35,11 @@ vi.mock('pdfjs-dist', () => ({
 // ai.ocrPage 가 실제로 호출된다. 스텁이 없으면 렌더가 먼저 실패해 "전량 공란" 이 되는데,
 // 그러면 ocrPage 호출 수로 회로차단기를 관측할 수 없다(테스트가 공허해진다).
 class FakeOffscreenCanvas {
+  /** 만들어진 캔버스의 크기(만든 순서대로) — OCR 에 보내는 쪽 그림의 크기다. */
+  static sizes: string[] = [];
   width: number;
   height: number;
-  constructor(w: number, h: number) { this.width = w; this.height = h; }
+  constructor(w: number, h: number) { this.width = w; this.height = h; FakeOffscreenCanvas.sizes.push(`${w}x${h}`); }
   getContext(): object { return {}; }
   convertToBlob(): Promise<{ arrayBuffer: () => Promise<ArrayBuffer> }> {
     return Promise.resolve({ arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer) });
@@ -98,6 +100,7 @@ const LONG = 'OCR 로 추출한 본문 텍스트입니다. '.repeat(4);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  FakeOffscreenCanvas.sizes = [];
   useAppStore.setState({
     settings: { ...DEFAULT_SETTINGS, provider: 'ollama', enableOcrFallback: true },
     notice: null,
@@ -326,5 +329,49 @@ describe('parsePdf OCR 배선 — 회로차단기와 실패 판정', () => {
     const doc = await parsePdf(pdfBuf(), 'scan.pdf', '/d/scan.pdf', { enableOcrFallback: true });
     expect(P.ocrPage).toHaveBeenCalledTimes(12);
     expect(doc.pageTexts).toHaveLength(12);
+  });
+});
+
+// 2026-12 실측(gemma4:e2b · 앱의 렌더 경로 그대로 · 지어낸 스캔 32쪽): 쪽 그림을 작게 그리면 OCR 이 무너진다 —
+// 배율 2.0 의 글자 오류율 1.7% 가 1.5 에서 10%, 1.0 에서 38% 이상(숫자는 열 개 가운데 서넛이 틀리고, 지어낸 글이 붙는다).
+// 종전에는 51쪽부터 1.5, 101쪽부터 1.0 으로 낮췄다 — 긴 스캔 문서일수록 OCR 이 나빴다.
+describe('OCR 쪽 그림 크기 — 쪽수가 많다고 로컬 OCR 의 그림을 줄이지 않는다', () => {
+  /** A4(595.28×841.89pt) 쪽만 든 스캔본 — 글자 층이 없다. 뷰포트는 실제 pdfjs 처럼 배율을 따른다. */
+  function mockA4Scan(numPages: number): void {
+    const page = {
+      ...makePage(),
+      // makePage 의 쪽당 2자는 50쪽이면 OCR 진입 임계(50자)를 넘긴다 — 여기서는 글자 층을 아예 비운다.
+      getTextContent: () => Promise.resolve({ items: [] }),
+      getViewport: ({ scale }: { scale: number }) => ({ width: 595.28 * scale, height: 841.89 * scale }),
+    };
+    P.getDocument.mockReturnValue({
+      promise: Promise.resolve({ numPages, getPage: vi.fn(() => Promise.resolve(page)) }),
+      destroy: vi.fn(() => Promise.resolve()),
+    });
+  }
+
+  /** 스캔본 하나를 OCR 하는 동안 만들어진 쪽 그림의 크기(중복 제거). */
+  async function pageImageSizes(provider: 'ollama' | 'claude', numPages: number): Promise<string[]> {
+    useAppStore.setState({ settings: { ...DEFAULT_SETTINGS, provider, enableOcrFallback: true } });
+    mockA4Scan(numPages);
+    ocrReturns(() => LONG);
+    const doc = await parsePdf(pdfBuf(), 'scan.pdf', '/d/scan.pdf', { enableOcrFallback: true });
+    expect(doc.isOcr).toBe(true);
+    expect(FakeOffscreenCanvas.sizes).toHaveLength(numPages);
+    return [...new Set(FakeOffscreenCanvas.sizes)];
+  }
+
+  it.each([50, 51, 100, 101, 120])('Ollama: %i쪽 스캔본의 쪽 그림은 모두 1191x1684 다', async (numPages) => {
+    expect(await pageImageSizes('ollama', numPages)).toEqual(['1191x1684']);
+  });
+
+  // 클라우드는 그림이 커지면 토큰 비용이 는다 — 정확도와 비용을 재지 않았으므로 종전 동작을 그대로 둔다.
+  it.each([
+    [50, '1191x1684'],
+    [51, '893x1263'],
+    [100, '893x1263'],
+    [101, '595x842'],
+  ])('Claude: %i쪽 스캔본의 쪽 그림은 종전대로 %s 다', async (numPages, size) => {
+    expect(await pageImageSizes('claude', numPages)).toEqual([size]);
   });
 });

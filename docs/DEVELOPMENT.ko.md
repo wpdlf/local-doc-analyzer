@@ -137,7 +137,8 @@ PDF 파일
 ┌─────────────────────────────────────────────────────┐
 │ 1-b. OCR Fallback (pdf-parser.ts, 스캔 PDF 전용)     │
 │    ├── 각 페이지를 OffscreenCanvas로 JPEG 렌더링     │
-│    │   └── scale 자동 조정 (50p+: 1.5, 100p+: 1.0)  │
+│    │   └── scale 2.0 (Ollama 는 쪽수와 무관)        │
+│    │       클라우드만 50p+: 1.5, 100p+: 1.0         │
 │    │       → 최대 3000px, GPU 메모리 즉시 해제        │
 │    ├── Provider-aware 배치 병렬로 Vision OCR 요청    │
 │    │   └── Ollama·Gemini 3쪽 / Claude·OpenAI 8쪽     │
