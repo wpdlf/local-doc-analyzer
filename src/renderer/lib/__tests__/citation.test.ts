@@ -410,6 +410,57 @@ describe('ReDoS 회귀 가드 (R46)', () => {
     expect(hits[0]).toMatchObject({ type: 'citation', page: 5 });
   });
 
+  // 2026-12: quote 꼬리가 `(?:\s*\|\s*[^\]\n]{0,200})?\s*\]` 이던 시절, 파이프 뒤 공백을 세 조각
+  // (`\s*` · `{0,200}` · 닫기 앞 `\s*`)이 나눠 읽을 수 있어 **opener 하나**로도 이차였다 — 닫히지 않은
+  // `[p.1|` 뒤 공백 8,000자에 3.3초, 길이가 두 배면 네 배. 위 "다수 opener" 가드는 opener 마다 공백이
+  // 한 칸이라 이 꼴을 타지 않는다. 16,000자면 회귀 시 13초대 · 정상은 수 ms 라 2초 선이 둘을 가른다.
+  it('CITATION_REGEX: 닫히지 않은 `[p.1|` + 긴 공백 한 줄도 즉시 처리(이차→선형)', () => {
+    const evil = '[p.1|' + ' '.repeat(16000);
+    const t0 = Date.now();
+    parseCitations(evil);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it('CITATION_REGEX: 문서명이 붙은 `[Beta.pdf p.1|` + 긴 탭 + 꼬리 글자도 즉시 처리(이차→선형)', () => {
+    const evil = '[Beta.pdf p.1|' + '\t'.repeat(16000) + 'x';
+    const t0 = Date.now();
+    stripCitations(evil);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  // 꼬리 모양을 바꿔도 받는 꼴은 그대로여야 한다 — 파이프 앞뒤 · 닫기 앞의 공백, 빈 quote, 200자 quote.
+  it('CITATION_REGEX: 파이프 앞뒤와 닫기 앞에 공백이 있어도 매칭한다', () => {
+    for (const token of [
+      '[p.5|quote]',
+      '[p.5 | quote ]',
+      '[p.5 |quote]',
+      '[p.5| 여러 낱말로 된 인용문 ]',
+      '[p.5|]',
+      '[p.5 ]',
+      '[p. 5]',
+      '[Beta.pdf p.5 | quote ]',
+      '[p.5|' + 'q'.repeat(200) + ']',
+    ]) {
+      const hits = parseCitations(`근거 ${token} 입니다`).filter((s) => s.type === 'citation');
+      expect(hits, token).toHaveLength(1);
+      expect(hits[0], token).toMatchObject({ type: 'citation', page: 5 });
+      expect(stripCitations(`근거 ${token} 입니다`), token).toBe('근거  입니다');
+    }
+  });
+
+  // 선형화의 값: 파이프 뒤는 **공백까지 합쳐** 한 줄 200자다. 종전에는 quote 앞뒤 공백(줄바꿈 포함)을
+  // 상한 밖에서 따로 받았는데, 바로 그 겹침이 이차의 원인이었다. 넘는 토큰은 QA27 이 적어 둔
+  // "긴 quote" 와 같은 길로 평문이 된다(quote 는 제거된 기능의 잔재 — 실제 모델 출력에서 본 적 없음).
+  it('CITATION_REGEX: 파이프 뒤는 공백을 합쳐 한 줄 200자까지 — 넘거나 줄을 넘으면 평문으로 남는다', () => {
+    const count = (s: string): number => parseCitations(s).filter((x) => x.type === 'citation').length;
+    expect(count('[p.5|' + ' '.repeat(150) + 'q'.repeat(50) + ']')).toBe(1);
+    expect(count('[p.5|' + ' '.repeat(150) + 'q'.repeat(51) + ']')).toBe(0);
+    expect(count('[p.5|\nquote]')).toBe(0);
+    expect(count('[p.5|quote\n]')).toBe(0);
+    // 파이프가 없는 토큰의 닫기 앞 공백은 종전대로 줄바꿈도 받는다.
+    expect(count('[p.5\n]')).toBe(1);
+  });
+
   it('normalizeCitationPlacement: 한 줄 다수 인용 클러스터 + 비매칭 꼬리도 즉시 처리(선형 — 카타스트로픽이면 수 초+)', () => {
     const evil = '[p.5] '.repeat(2000) + 'x'; // 과거 standalone 정규식의 지수 백트래킹 트리거
     const t0 = Date.now();
