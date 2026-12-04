@@ -137,7 +137,8 @@ PDF file
 ┌─────────────────────────────────────────────────────┐
 │ 1-b. OCR fallback (pdf-parser.ts, scanned PDFs)      │
 │    ├── Render each page to JPEG via OffscreenCanvas  │
-│    │   └── auto scale (50p+: 1.5, 100p+: 1.0)        │
+│    │   └── scale 2.0 (Ollama: any page count;        │
+│    │       cloud only: 50p+ 1.5, 100p+ 1.0)          │
 │    │       → 3000px cap, GPU memory freed eagerly    │
 │    ├── Provider-aware parallel Vision OCR batches    │
 │    │   └── Ollama·Gemini 3 / Claude·OpenAI 8 pages   │
