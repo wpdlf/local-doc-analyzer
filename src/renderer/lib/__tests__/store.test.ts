@@ -26,8 +26,14 @@ import { useAppStore, whenSettingsCommitted, flushPendingWrites } from '../store
 // 선언 순서가 바뀌면 뒤 describe 의 "아직 미저장" 단언이 앞 테스트가 남긴 '0.55' 를 보고 깨졌다
 // (고정 순서에서만 그린 — 순서 의존). 각 describe 의 개별 delete 에 의존하는 대신(하나 빠뜨리면
 // 재발한다) 여기서 통째로 비운다.
+//
+// 스토어 상태도 같다(2026-12, 셔플 시드 40개 실측): `useAppStore` 는 파일 전체가 나눠 쓰는 하나라,
+// 형제 테스트가 바꾼 배율(1.5) · 분할 비율(0.7 · 0.35)이 남아 `기본값은 1` · `기본값은 0.5` 가 각각
+// 29 · 28개 시드에서 깨졌다 — 선언 순서에서는 그 둘이 describe 의 첫 테스트라 통과했을 뿐이다.
+// 필드를 골라 되돌리면 다음 필드에서 재발하므로 모듈 초기 상태로 통째로 되돌린다.
 beforeEach(() => {
   for (const k of Object.keys(lsStore)) delete lsStore[k];
+  useAppStore.setState(useAppStore.getInitialState(), true);
 });
 
 // 각 테스트 진입 시 스트림/메시지 상태만 초기화 — timer 는 fake 사용.
